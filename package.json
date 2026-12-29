@@ -1,0 +1,13 @@
+{
+  "name": "remo",
+  "version": "1.0.0",
+  "description": "Remo — Lightweight cross-platform remote desktop alternative to AnyDesk (Ubuntu Wayland/X11 & Windows)",
+  "private": true,
+  "scripts": {
+    "relay": "npm --prefix relay-server start",
+    "app": "npm --prefix desktop-app start",
+    "install:all": "npm --prefix relay-server install && npm --prefix desktop-app install",
+    "build:linux": "npm --prefix desktop-app run build:linux",
+    "build:win": "npm --prefix desktop-app run build:win"
+  }
+}

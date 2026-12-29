@@ -1,0 +1,65 @@
+{
+  "name": "remo-desktop",
+  "version": "1.0.0",
+  "description": "Remo — Lightweight cross-platform remote desktop (Ubuntu Wayland/X11 & Windows)",
+  "main": "main.js",
+  "author": "mdabdullah98",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "build:linux": "electron-builder --linux AppImage deb",
+    "build:win": "electron-builder --win nsis portable",
+    "build:all": "electron-builder --linux --win"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.remo.app",
+    "productName": "Remo",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "input-control.js",
+      "renderer/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "${productName}-${version}-${arch}-${target}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Remo"
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "target": ["AppImage", "deb"],
+      "category": "Network",
+      "maintainer": "mdabdullah98 <abdullah.md@seu.edu.bd>",
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
+      "synopsis": "Lightweight remote desktop alternative to AnyDesk"
+    }
+  }
+}

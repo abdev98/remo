@@ -1,0 +1,198 @@
+# Remo
+
+<p align="center">
+  <img src="desktop-app/assets/icon.png" alt="Remo Icon" width="110" height="110" />
+</p>
+
+**Remo** is a lightweight, cross-platform remote desktop alternative to AnyDesk built with **Electron + WebRTC + Node.js**.
+It is specifically designed to work smoothly on **Ubuntu (Wayland & X11)** and **Windows 10/11**, without AnyDesk's Wayland black-screen or connection-timeout issues.
+
+---
+
+## Features
+
+- **Ubuntu Wayland & X11 Ready**: Enables `WebRTCPipeWireCapturer` automatically on Wayland sessions.
+- **Cross-Platform (Ubuntu & Windows)**: One lightweight codebase with automated **GitHub Actions** builds for Windows `.exe` (Installer & Portable) and Linux (`.AppImage` & `.deb`).
+- **Any-Network Connectivity (No Network Issues)**:
+  - Direct **WebRTC P2P** streaming with STUN/TURN support.
+  - Automatic **WebSocket Relay Fallback** when symmetric NAT or strict firewalls block direct P2P.
+  - Built-in **LAN Relay Server** toggle for instant zero-config local network use.
+  - Ready-to-deploy **Cloud Relay Server** (`relay-server/`) with Docker & one-click Render blueprint.
+- **Granular Permissions Control**:
+  - When a remote device requests access, choose **exact permissions** before accepting:
+    - View Screen
+    - Mouse & Keyboard Control
+    - Clipboard Sync
+    - File Transfer (up to 25 MB)
+    - System Audio
+    - System Actions (Lock / Restart / Shut Down)
+  - Live **permission toggles** in the top banner during an active session (revoke any permission instantly).
+- **Unattended Access (Password Login)**:
+  - Set a password in Settings (stored securely using `crypto.scrypt` + salt).
+  - If a remote device sends the correct password, Remo connects **automatically without manual approval** using your configured Unattended Permissions.
+- **Auto-Run on PC Boot**:
+  - One toggle enables auto-start on boot and minimize-to-tray on **both Ubuntu (`~/.config/autostart/remo.desktop`) and Windows (Startup / Login Items)**.
+
+---
+
+## Project Structure
+
+```text
+.
+├── desktop-app/              # Electron desktop app (Ubuntu & Windows)
+│   ├── assets/icon.png       # Remo 512x512 app icon
+│   ├── main.js               # Main process, tray, autostart, IPC, crypto
+│   ├── preload.js            # Secure contextBridge API
+│   ├── input-control.js      # Cross-platform mouse/keyboard controller
+│   └── renderer/             # Lightweight HTML/CSS/JS UI & WebRTC client
+├── relay-server/             # Lightweight WebSocket signaling & relay server
+│   ├── server.js
+│   ├── Dockerfile
+│   └── render.yaml           # Free-tier Render.com deployment blueprint
+├── scripts/
+│   ├── start-all.sh          # Start local relay + Remo app on Linux
+│   └── start-relay.sh        # Start relay server only
+└── .github/workflows/
+    └── build.yml             # Automated Windows .exe & Linux builds
+```
+
+---
+
+## Quick Start (Local / Development)
+
+### 1. Install Dependencies
+
+```bash
+npm run install:all
+```
+
+### 2. Run on Ubuntu (Relay + App together)
+
+```bash
+chmod +x scripts/*.sh
+./scripts/start-all.sh
+```
+
+Or run them separately:
+
+```bash
+# Terminal 1 (Relay Server)
+npm run relay
+
+# Terminal 2 (Remo App)
+npm run app
+```
+
+### 3. Enable Full Remote Mouse/Keyboard Control on Ubuntu
+
+Remo automatically checks your display server in **Settings → System Diagnostics**.
+
+- **Ubuntu Wayland (default on modern Ubuntu)**:
+  ```bash
+  sudo apt update && sudo apt install -y ydotool
+  sudo systemctl enable --now ydotool
+  ```
+- **Ubuntu X11**:
+  ```bash
+  sudo apt update && sudo apt install -y xdotool
+  ```
+
+> **Windows**: No extra tools needed! Remo uses built-in Win32 `user32.dll` input control out of the box.
+
+---
+
+## Connect from ANY Network (Internet)
+
+To connect between different networks (for example, office Wi-Fi to home PC or mobile hotspot):
+
+### Option A: Deploy Relay Server Free on Render.com (Recommended)
+
+1. Push this repo to your GitHub.
+2. Go to [Render](https://render.com) → **New** → **Blueprint** (or **Web Service** pointing to `relay-server/`).
+3. Render automatically reads `relay-server/render.yaml` and deploys your server.
+4. Copy your public WebSocket URL, e.g.:
+   ```text
+   wss://remo-relay.onrender.com
+   ```
+5. On **both** your Ubuntu PC and Windows PC, open **Remo → Settings → Identity & Network**, paste that URL into **Relay Server URL**, and click **Save Network Settings**.
+
+### Option B: Self-Host with Docker (VPS / Home Server)
+
+```bash
+cd relay-server
+docker build -t remo-relay .
+docker run -d --name remo-relay --restart unless-stopped -p 8080:8080 remo-relay
+```
+
+Put a reverse proxy (Caddy / Nginx / Cloudflare Tunnel) in front of port `8080` so clients can connect securely via `wss://your-domain.com`.
+
+### Option C: LAN Only (Same Wi-Fi / Office Network)
+
+1. On one PC, open **Remo → Settings → Start Built-in LAN Relay**.
+2. It will show your LAN URL like `ws://192.168.1.15:8080`.
+3. Paste that URL into **Relay Server URL** on the other PC(s).
+
+---
+
+## Build Windows `.exe` & Linux Packages
+
+### Automatic Build via GitHub Actions (Recommended)
+
+1. Push this project to GitHub.
+2. Open the **Actions** tab on GitHub.
+3. Wait for **Build Remo (Windows & Linux)** to finish.
+4. Download the artifacts:
+   - `Remo-Windows`: `Remo-1.0.0-x64-nsis.exe` (Installer) & `Remo-1.0.0-x64-portable.exe` (No install needed!)
+   - `Remo-Linux`: `Remo-1.0.0-x86_64.AppImage` & `Remo-1.0.0-amd64.deb`
+
+To publish a GitHub Release automatically:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+### Local Build
+
+```bash
+# Linux (.AppImage & .deb)
+npm run build:linux
+
+# Windows (run on a Windows machine)
+npm run build:win
+```
+
+---
+
+## Auto-Run on PC Boot
+
+1. Open **Remo → Settings → Unattended Access & Startup**.
+2. Turn **ON**:
+   - **Auto-run when PC turns on**
+   - **Minimize to tray on close**
+3. (Optional) Set an **Unattended Password** so you can connect anytime without clicking Accept.
+
+---
+
+## Push to GitHub
+
+```bash
+git init
+git add .
+git commit -m "Initial commit: Remo remote desktop"
+git branch -M main
+git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
+git push -u origin main
+```
+
+---
+
+## Security Notes
+
+- Passwords are **never** stored in plain text — Remo stores a random salt + `scrypt` hash.
+- Always use `wss://` (TLS) for public internet relay servers so traffic and passwords are encrypted in transit.
+- You can revoke any permission live during a session from the top banner, or click **Disconnect** anytime.
+
+## License
+
+MIT
