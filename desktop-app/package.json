@@ -4,6 +4,7 @@
   "description": "Remo — Lightweight cross-platform remote desktop (Ubuntu Wayland/X11 & Windows)",
   "main": "main.js",
   "author": "mdabdullah98",
+  "homepage": "https://github.com/abdev98/remo",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
