@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('remoAPI', {
   verifyPassword: (password) => ipcRenderer.invoke('password:verify', password),
   getDiagnostics: () => ipcRenderer.invoke('system:diagnostics'),
   getScreenSources: () => ipcRenderer.invoke('screen:sources'),
+  setActiveDisplay: (displayId) => ipcRenderer.invoke('screen:set-active-display', displayId),
   getPrimaryDisplayBounds: () => ipcRenderer.invoke('screen:bounds'),
   sendInputEvent: (event) => ipcRenderer.send('input:event', event),
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),

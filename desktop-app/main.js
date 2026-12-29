@@ -387,37 +387,60 @@ function registerIpcHandlers() {
     };
   });
 
+  let activeDisplayId = null;
+
+  function getActiveDisplay() {
+    if (activeDisplayId) {
+      const match = screen.getAllDisplays().find((d) => String(d.id) === String(activeDisplayId));
+      if (match) return match;
+    }
+    return screen.getPrimaryDisplay();
+  }
+
   ipcMain.handle('screen:sources', async () => {
+    const primary = screen.getPrimaryDisplay();
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
       thumbnailSize: { width: 320, height: 180 }
     });
-    return sources.map((s) => ({
+    const mapped = sources.map((s) => ({
       id: s.id,
       name: s.name,
       display_id: s.display_id,
+      isPrimary: String(s.display_id) === String(primary.id),
       thumbnail: s.thumbnail.toDataURL()
+    }));
+    // Always put Primary / Screen 1 first so default selection is Screen 1
+    mapped.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
+    return mapped.map((s, idx) => ({
+      ...s,
+      index: idx + 1
     }));
   });
 
+  ipcMain.handle('screen:set-active-display', (_e, displayId) => {
+    activeDisplayId = displayId ? String(displayId) : null;
+    return true;
+  });
+
   ipcMain.handle('screen:bounds', () => {
-    const primary = screen.getPrimaryDisplay();
+    const display = getActiveDisplay();
     return {
-      width: primary.size.width,
-      height: primary.size.height,
-      scaleFactor: primary.scaleFactor,
-      x: primary.bounds.x,
-      y: primary.bounds.y
+      width: display.size.width,
+      height: display.size.height,
+      scaleFactor: display.scaleFactor,
+      x: display.bounds.x,
+      y: display.bounds.y
     };
   });
 
   ipcMain.on('input:event', (_e, event) => {
-    const primary = screen.getPrimaryDisplay();
+    const display = getActiveDisplay();
     inputController.handleEvent(event, {
-      width: primary.size.width,
-      height: primary.size.height,
-      x: primary.bounds.x,
-      y: primary.bounds.y
+      width: display.size.width,
+      height: display.size.height,
+      x: display.bounds.x,
+      y: display.bounds.y
     });
   });
 

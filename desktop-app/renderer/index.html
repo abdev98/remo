@@ -47,6 +47,9 @@
         <label class="chip-toggle"><input type="checkbox" data-live-perm="audio" /><span>Audio</span></label>
         <label class="chip-toggle"><input type="checkbox" data-live-perm="system" /><span>System</span></label>
       </div>
+      <select id="hostScreenSelect" class="toolbar-select" title="Switch Shared Screen">
+        <option value="">Screen 1</option>
+      </select>
       <button class="btn btn-danger btn-sm" id="endIncomingBtn">Disconnect</button>
     </div>
 
@@ -263,6 +266,9 @@
         </div>
 
         <div class="viewer-controls">
+          <select id="viewerScreenSelect" class="toolbar-select" title="Switch Remote Screen">
+            <option value="">Screen 1</option>
+          </select>
           <button class="btn btn-ghost btn-xs" id="viewerFitBtn" title="Toggle Fit/Original">Fit</button>
           <button class="btn btn-ghost btn-xs" id="viewerControlToggleBtn" title="Toggle Mouse/Keyboard">Control: ON</button>
           <button class="btn btn-ghost btn-xs" id="viewerClipboardBtn" title="Sync Clipboard">Clipboard</button>
@@ -297,6 +303,12 @@
         <p class="muted" id="reqPeerMeta">ID: --- --- ---</p>
 
         <div class="divider"></div>
+        <label class="field" style="margin-bottom:12px;">
+          <span class="eyebrow" style="margin-bottom:4px;">SCREEN TO SHARE</span>
+          <select id="reqScreenSelect" class="toolbar-select" style="width:100%; padding:8px 10px;">
+            <option value="">Screen 1 (Default)</option>
+          </select>
+        </label>
         <div class="eyebrow" style="margin-bottom:8px;">CHOOSE PERMISSIONS TO GRANT</div>
         <div class="perm-grid" id="modalPermsGrid"></div>
 

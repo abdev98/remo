@@ -248,10 +248,64 @@ async function handleIncomingRequest(msg) {
   state.el.reqPeerTitle.textContent = `${msg.fromName || 'Remote device'} wants to connect`;
   state.el.reqPeerMeta.textContent = `ID: ${formatId(msg.fromId)} • ${msg.fromPlatform || 'Unknown OS'}`;
   buildPermissionGrid(state.el.modalPermsGrid, state.config.defaultPermissions, 'modalPerm');
+  await populateScreenSelect(state.el.reqScreenSelect);
   state.el.requestModal.classList.remove('hidden');
 }
 
-async function acceptIncomingSession(req, permissions, unattended = false) {
+function formatScreenLabel(src, idx) {
+  const num = src.index || idx + 1;
+  return src.isPrimary ? `Screen ${num} (Primary)` : `Screen ${num}`;
+}
+
+async function populateScreenSelect(selectEl, selectedId = null, preloadedSources = null) {
+  if (!selectEl) return [];
+  let sources = preloadedSources;
+  if (!sources) {
+    try {
+      sources = await window.remoAPI.getScreenSources();
+    } catch {
+      sources = [];
+    }
+  }
+  selectEl.innerHTML = '';
+  if (!sources.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'Screen 1';
+    selectEl.appendChild(opt);
+    return sources;
+  }
+  sources.forEach((s, idx) => {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    opt.textContent = formatScreenLabel(s, idx);
+    selectEl.appendChild(opt);
+  });
+  const target = selectedId && sources.some((s) => s.id === selectedId) ? selectedId : sources[0].id;
+  selectEl.value = target;
+  return sources;
+}
+
+function serializeScreensList(sources) {
+  return (sources || []).map((s, idx) => ({
+    id: s.id,
+    display_id: s.display_id,
+    index: s.index || idx + 1,
+    isPrimary: Boolean(s.isPrimary),
+    label: formatScreenLabel(s, idx)
+  }));
+}
+
+function sendScreensListToPeer(session) {
+  if (!session || !session.screens) return;
+  sendDataToPeer(session, {
+    kind: 'screens-list',
+    screens: session.screens,
+    activeSourceId: session.activeSourceId || ''
+  });
+}
+
+async function acceptIncomingSession(req, permissions, unattended = false, preferredSourceId = null) {
   if (state.hostSession) {
     closeHostSession(true);
   }
@@ -265,6 +319,8 @@ async function acceptIncomingSession(req, permissions, unattended = false) {
     pc: null,
     dc: null,
     stream: null,
+    screens: [],
+    activeSourceId: preferredSourceId || null,
     fallbackTimer: null,
     fallbackCanvas: null
   };
@@ -281,7 +337,7 @@ async function acceptIncomingSession(req, permissions, unattended = false) {
   showIncomingBanner(session);
 
   if (session.permissions.view) {
-    await startHostMediaAndRTC(session);
+    await startHostMediaAndRTC(session, preferredSourceId);
   }
 }
 
@@ -295,12 +351,14 @@ function showIncomingBanner(session) {
   state.el.incomingSessionBanner.classList.remove('hidden');
 }
 
-async function captureHostStream(includeAudio) {
+async function captureHostStream(includeAudio, preferredSourceId = null) {
   const sources = await window.remoAPI.getScreenSources();
   if (!sources.length) {
     throw new Error('No screen source available to share.');
   }
-  const primary = sources[0];
+  // Default to Screen 1 (sources[0], sorted primary first)
+  const chosen =
+    (preferredSourceId && sources.find((s) => s.id === preferredSourceId)) || sources[0];
   const constraints = {
     audio: includeAudio
       ? {
@@ -312,19 +370,25 @@ async function captureHostStream(includeAudio) {
     video: {
       mandatory: {
         chromeMediaSource: 'desktop',
-        chromeMediaSourceId: primary.id,
+        chromeMediaSourceId: chosen.id,
         maxWidth: 1920,
         maxHeight: 1080,
         maxFrameRate: 30
       }
     }
   };
-  return navigator.mediaDevices.getUserMedia(constraints);
+  const stream = await navigator.mediaDevices.getUserMedia(constraints);
+  return { stream, sources, activeSource: chosen };
 }
 
-async function startHostMediaAndRTC(session) {
+async function startHostMediaAndRTC(session, preferredSourceId = null) {
   try {
-    session.stream = await captureHostStream(Boolean(session.permissions.audio));
+    const captured = await captureHostStream(Boolean(session.permissions.audio), preferredSourceId);
+    session.stream = captured.stream;
+    session.screens = serializeScreensList(captured.sources);
+    session.activeSourceId = captured.activeSource.id;
+    await window.remoAPI.setActiveDisplay(captured.activeSource.display_id);
+    await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, captured.sources);
   } catch (err) {
     toast(`Screen capture error: ${err.message}`, 'error');
     return;
@@ -339,6 +403,9 @@ async function startHostMediaAndRTC(session) {
 
   const dc = pc.createDataChannel('remo-data');
   session.dc = dc;
+  dc.onopen = () => {
+    sendScreensListToPeer(session);
+  };
   dc.onmessage = (e) => {
     try {
       handleHostControlPayload(JSON.parse(e.data));
@@ -346,6 +413,18 @@ async function startHostMediaAndRTC(session) {
       // ignore
     }
   };
+
+  // Send available screens list immediately over WS relay so viewer dropdown populates fast
+  sendWS({
+    type: 'relay-data',
+    targetId: session.peerId,
+    sessionId: session.sessionId,
+    payload: {
+      kind: 'screens-list',
+      screens: session.screens,
+      activeSourceId: session.activeSourceId
+    }
+  });
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
@@ -470,8 +549,67 @@ async function handleHostControlPayload(payload) {
       }
       break;
 
+    case 'get-screens':
+      if (session.permissions.view) {
+        const sources = await window.remoAPI.getScreenSources();
+        session.screens = serializeScreensList(sources);
+        sendScreensListToPeer(session);
+      }
+      break;
+
+    case 'switch-screen':
+      if (session.permissions.view && payload.sourceId) {
+        await switchHostScreen(session, payload.sourceId, true);
+      }
+      break;
+
     default:
       break;
+  }
+}
+
+async function switchHostScreen(session, sourceId, requestedByViewer = false) {
+  if (!session || !session.permissions.view) return;
+  try {
+    const captured = await captureHostStream(false, sourceId);
+    const newVideoTrack = captured.stream.getVideoTracks()[0];
+    if (!newVideoTrack) {
+      throw new Error('Could not capture selected screen.');
+    }
+
+    // Replace WebRTC sender track seamlessly without reconnecting
+    if (session.pc) {
+      const videoSender = session.pc
+        .getSenders()
+        .find((s) => s.track && s.track.kind === 'video');
+      if (videoSender) {
+        await videoSender.replaceTrack(newVideoTrack);
+      }
+    }
+
+    // Stop previous video track and keep audio track if present
+    const audioTracks = session.stream ? session.stream.getAudioTracks() : [];
+    if (session.stream) {
+      session.stream.getVideoTracks().forEach((t) => t.stop());
+    }
+    session.stream = new MediaStream([newVideoTrack, ...audioTracks]);
+
+    session.screens = serializeScreensList(captured.sources);
+    session.activeSourceId = captured.activeSource.id;
+    await window.remoAPI.setActiveDisplay(captured.activeSource.display_id);
+    await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, captured.sources);
+
+    // If relay fallback is active, restart it so it streams from the new MediaStream
+    if (session.fallbackTimer) {
+      stopHostFallbackStream(session);
+      startHostFallbackStream(session);
+    }
+
+    sendScreensListToPeer(session);
+    const label = formatScreenLabel(captured.activeSource, (captured.activeSource.index || 1) - 1);
+    toast(requestedByViewer ? `Remote switched to ${label}` : `Sharing ${label}`);
+  } catch (err) {
+    toast(`Failed to switch screen: ${err.message}`, 'error');
   }
 }
 
@@ -487,6 +625,7 @@ function closeHostSession(notifyPeer = true) {
     });
   }
   stopHostFallbackStream(session);
+  window.remoAPI.setActiveDisplay(null);
   if (session.stream) {
     session.stream.getTracks().forEach((t) => t.stop());
   }
@@ -670,6 +809,24 @@ async function handleViewerDataPayload(payload) {
   } else if (payload.kind === 'clipboard-value') {
     await window.remoAPI.writeClipboard(payload.text);
     toast('Clipboard synced from remote PC.');
+  } else if (payload.kind === 'screens-list') {
+    const screens = Array.isArray(payload.screens) ? payload.screens : [];
+    const sel = state.el.viewerScreenSelect;
+    if (sel && screens.length) {
+      sel.innerHTML = '';
+      screens.forEach((s, idx) => {
+        const opt = document.createElement('option');
+        opt.value = s.id;
+        opt.textContent = s.label || `Screen ${s.index || idx + 1}`;
+        sel.appendChild(opt);
+      });
+      if (payload.activeSourceId && screens.some((s) => s.id === payload.activeSourceId)) {
+        sel.value = payload.activeSourceId;
+      } else {
+        sel.value = screens[0].id;
+      }
+      sel.disabled = screens.length <= 1;
+    }
   }
 }
 
@@ -882,7 +1039,7 @@ function hydrateUI() {
 function cacheElements() {
   const ids = [
     'relayStatusDot', 'relayStatusText', 'incomingSessionBanner', 'incomingPeerLabel',
-    'incomingPeerMode', 'livePermToggles', 'endIncomingBtn', 'myDeviceId', 'copyIdBtn',
+    'incomingPeerMode', 'livePermToggles', 'hostScreenSelect', 'endIncomingBtn', 'myDeviceId', 'copyIdBtn',
     'myDeviceName', 'myPlatformTag', 'homeRelayLabel', 'homeAutostartLabel', 'unattendedBadge',
     'reconnectRelayBtn', 'goSettingsBtn', 'connectForm', 'remoteIdInput', 'remotePasswordInput',
     'connectFeedback', 'recentsList', 'clearRecentsBtn', 'settingDeviceName', 'settingRelayUrl',
@@ -892,10 +1049,10 @@ function cacheElements() {
     'passwordStatusText', 'defaultPermsGrid', 'saveDefaultPermsBtn', 'unattendedPermsGrid',
     'saveUnattendedPermsBtn', 'diagnosticsGrid', 'diagnosticsHints', 'refreshDiagBtn',
     'viewerOverlay', 'viewerPeerName', 'viewerTransportBadge', 'viewerPermsSummary',
-    'viewerFitBtn', 'viewerControlToggleBtn', 'viewerClipboardBtn', 'viewerSendFileBtn',
+    'viewerScreenSelect', 'viewerFitBtn', 'viewerControlToggleBtn', 'viewerClipboardBtn', 'viewerSendFileBtn',
     'viewerSystemActionSelect', 'viewerFullscreenBtn', 'viewerDisconnectBtn', 'remoteVideo',
     'remoteFallbackImg', 'viewerStatusOverlay', 'viewerStatusOverlayText', 'requestModal',
-    'reqPeerTitle', 'reqPeerMeta', 'modalPermsGrid', 'rejectRequestBtn', 'acceptRequestBtn',
+    'reqPeerTitle', 'reqPeerMeta', 'reqScreenSelect', 'modalPermsGrid', 'rejectRequestBtn', 'acceptRequestBtn',
     'toastContainer'
   ];
   for (const id of ids) {
@@ -956,7 +1113,8 @@ function bindEvents() {
     state.el.requestModal.classList.add('hidden');
     if (!req) return;
     const perms = readPermissionGrid(state.el.modalPermsGrid, 'modalPerm');
-    await acceptIncomingSession(req, perms, false);
+    const selectedScreenId = state.el.reqScreenSelect?.value || null;
+    await acceptIncomingSession(req, perms, false, selectedScreenId);
   });
 
   state.el.rejectRequestBtn.addEventListener('click', () => {
@@ -988,9 +1146,21 @@ function bindEvents() {
     }
   });
 
+  state.el.hostScreenSelect.addEventListener('change', async (e) => {
+    if (!state.hostSession || !e.target.value) return;
+    await switchHostScreen(state.hostSession, e.target.value, false);
+  });
+
   state.el.endIncomingBtn.addEventListener('click', () => closeHostSession(true));
 
   // Viewer toolbar buttons
+  state.el.viewerScreenSelect.addEventListener('change', (e) => {
+    const sourceId = e.target.value;
+    if (!sourceId || !state.viewerSession || !state.viewerSession.permissions.view) return;
+    sendDataToPeer(state.viewerSession, { kind: 'switch-screen', sourceId });
+    toast('Switching remote screen…');
+  });
+
   state.el.viewerDisconnectBtn.addEventListener('click', () => closeViewerSession(true));
   state.el.viewerFitBtn.addEventListener('click', () => {
     if (!state.viewerSession) return;
