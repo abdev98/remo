@@ -15,7 +15,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { execFile, execFileSync, spawn } = require('child_process');
 const { InputController } = require('./input-control');
 
 const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
@@ -40,6 +40,7 @@ const DEFAULT_ICE_SERVERS = [
 ];
 
 let mainWindow = null;
+let stopWaylandPortalFn = null;
 let tray = null;
 let isQuitting = false;
 let inputController = null;
@@ -66,6 +67,7 @@ function defaultConfig() {
     unattendedEnabled: false,
     passwordSalt: null,
     passwordHash: null,
+    waylandRestoreToken: null,
     defaultPermissions: { ...DEFAULT_PERMISSIONS },
     unattendedPermissions: { ...DEFAULT_PERMISSIONS, system: false },
     iceServers: DEFAULT_ICE_SERVERS,
@@ -375,16 +377,147 @@ function registerIpcHandlers() {
     }
   });
 
+  let waylandPortalProc = null;
+  let waylandPortalReady = false;
+  let waylandPortalBuf = '';
+
+  function resolveWaylandHelperPath() {
+    const unpacked = path.join(__dirname.replace('app.asar', 'app.asar.unpacked'), 'wayland-portal-helper.py');
+    if (fs.existsSync(unpacked)) return unpacked;
+    const local = path.join(__dirname, 'wayland-portal-helper.py');
+    if (fs.existsSync(local)) return local;
+    return null;
+  }
+
+  function isWaylandPortalAvailable() {
+    if (!isWayland) return false;
+    const helperPath = resolveWaylandHelperPath();
+    if (!helperPath) return false;
+    try {
+      execFileSync('python3', ['-c', "import gi; gi.require_version('Gst','1.0'); from gi.repository import Gio, GLib, Gst"], {
+        stdio: 'ignore'
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const waylandPortalAvailable = isWaylandPortalAvailable();
+
+  function sendWaylandPortalCmd(obj) {
+    if (!waylandPortalProc || !waylandPortalProc.stdin || waylandPortalProc.killed) return false;
+    try {
+      waylandPortalProc.stdin.write(JSON.stringify(obj) + '\n');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function stopWaylandPortal() {
+    waylandPortalReady = false;
+    if (!waylandPortalProc) return;
+    const proc = waylandPortalProc;
+    waylandPortalProc = null;
+    waylandPortalBuf = '';
+    try {
+      proc.stdin.write(JSON.stringify({ cmd: 'stop' }) + '\n');
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      try {
+        if (!proc.killed) proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }, 300);
+  }
+  stopWaylandPortalFn = stopWaylandPortal;
+
+  function startWaylandPortal() {
+    stopWaylandPortal();
+    const helperPath = resolveWaylandHelperPath();
+    if (!helperPath) {
+      return { ok: false, error: 'wayland-portal-helper.py not found.' };
+    }
+    const cfg = loadConfig();
+    const args = [helperPath];
+    if (cfg.waylandRestoreToken) {
+      args.push(`--restore-token=${cfg.waylandRestoreToken}`);
+    }
+    waylandPortalBuf = '';
+    waylandPortalReady = false;
+    waylandPortalProc = spawn('python3', args, {
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    waylandPortalProc.stdout.on('data', (chunk) => {
+      waylandPortalBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = waylandPortalBuf.indexOf('\n')) !== -1) {
+        const line = waylandPortalBuf.slice(0, nl).trim();
+        waylandPortalBuf = waylandPortalBuf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.type === 'ready') {
+          waylandPortalReady = true;
+          if (msg.restoreToken) {
+            const cur = loadConfig();
+            if (cur.waylandRestoreToken !== msg.restoreToken) {
+              saveConfig({ ...cur, waylandRestoreToken: msg.restoreToken });
+            }
+          }
+        } else if (msg.type === 'error') {
+          waylandPortalReady = false;
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('wayland-portal:event', msg);
+        }
+      }
+    });
+    waylandPortalProc.on('exit', () => {
+      waylandPortalReady = false;
+      waylandPortalProc = null;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('wayland-portal:event', { type: 'stopped' });
+      }
+    });
+    return { ok: true };
+  }
+
   ipcMain.handle('system:diagnostics', () => {
     const diag = inputController.getDiagnostics();
+    const cfg = loadConfig();
     return {
       ...diag,
       localIps: getLocalIps(),
       electronVersion: process.versions.electron,
       nodeVersion: process.versions.node,
       appVersion: app.getVersion(),
-      waylandPipeWireEnabled: isWayland
+      waylandPipeWireEnabled: isWayland,
+      waylandPortalAvailable,
+      hasWaylandRestoreToken: Boolean(cfg.waylandRestoreToken)
     };
+  });
+
+  ipcMain.handle('wayland-portal:start', () => startWaylandPortal());
+  ipcMain.handle('wayland-portal:stop', () => {
+    stopWaylandPortal();
+    return true;
+  });
+  ipcMain.handle('wayland-portal:switch-stream', (_e, streamIndex) => {
+    return sendWaylandPortalCmd({ cmd: 'switch_stream', streamIndex: Number(streamIndex || 0) });
+  });
+  ipcMain.handle('wayland-portal:reset-token', () => {
+    const cfg = loadConfig();
+    saveConfig({ ...cfg, waylandRestoreToken: null });
+    return true;
   });
 
   let activeDisplayId = null;
@@ -435,6 +568,10 @@ function registerIpcHandlers() {
   });
 
   ipcMain.on('input:event', (_e, event) => {
+    if (waylandPortalReady && waylandPortalProc) {
+      sendWaylandPortalCmd({ cmd: 'input', event });
+      return;
+    }
     const display = getActiveDisplay();
     inputController.handleEvent(event, {
       width: display.size.width,
@@ -554,6 +691,7 @@ if (!singleInstanceLock) {
 
   app.on('before-quit', async () => {
     isQuitting = true;
+    if (stopWaylandPortalFn) stopWaylandPortalFn();
     if (inputController) inputController.dispose();
     if (localRelayInstance) await stopLocalRelay();
   });

@@ -29,9 +29,13 @@
       "main.js",
       "preload.js",
       "input-control.js",
+      "wayland-portal-helper.py",
       "renderer/**/*",
       "assets/**/*",
       "package.json"
+    ],
+    "asarUnpack": [
+      "wayland-portal-helper.py"
     ],
     "win": {
       "icon": "assets/icon.png",

@@ -381,7 +381,133 @@ async function captureHostStream(includeAudio, preferredSourceId = null) {
   return { stream, sources, activeSource: chosen };
 }
 
+function isWaylandPortalMode() {
+  return Boolean(
+    state.diagnostics &&
+    state.diagnostics.sessionType === 'wayland' &&
+    state.diagnostics.waylandPortalAvailable
+  );
+}
+
+async function handleWaylandPortalEvent(msg) {
+  const session = state.hostSession;
+  if (!msg) return;
+
+  if (msg.type === 'ready') {
+    if (!session || session.mode !== 'wayland-portal') return;
+    session.screens = (msg.streams || []).map((s, idx) => ({
+      id: s.id,
+      display_id: String(s.node_id),
+      index: s.index || idx + 1,
+      isPrimary: Boolean(s.isPrimary),
+      label: s.label || `Screen ${idx + 1}`
+    }));
+    const idx = Number(msg.activeStreamIndex || 0);
+    session.activeSourceId = session.screens[idx]?.id || session.screens[0]?.id || '';
+    await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, session.screens);
+    sendScreensListToPeer(session);
+    state.el.incomingPeerMode.textContent = session.unattended
+      ? 'Unattended • Wayland Portal'
+      : 'Connected • Wayland Portal';
+    if (msg.restoreToken) {
+      toast('Wayland permission saved — future connections will auto-connect!');
+    }
+    return;
+  }
+
+  if (msg.type === 'frame') {
+    if (!session || session.mode !== 'wayland-portal' || !session.permissions.view) return;
+    const payload = { kind: 'frame', dataUrl: msg.dataUrl };
+    if (session.dc && session.dc.readyState === 'open' && session.dc.bufferedAmount < 512000) {
+      try {
+        session.dc.send(JSON.stringify(payload));
+        return;
+      } catch {
+        // fall through to WS relay
+      }
+    }
+    sendWS({
+      type: 'relay-data',
+      targetId: session.peerId,
+      sessionId: session.sessionId,
+      payload
+    });
+    return;
+  }
+
+  if (msg.type === 'stream-changed') {
+    if (!session || session.mode !== 'wayland-portal') return;
+    const idx = Number(msg.activeStreamIndex || 0);
+    if (session.screens[idx]) {
+      session.activeSourceId = session.screens[idx].id;
+      await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, session.screens);
+      sendScreensListToPeer(session);
+    }
+    return;
+  }
+
+  if (msg.type === 'error') {
+    toast(`Wayland Portal error: ${msg.message || 'Unknown error'}`, 'error');
+  }
+}
+
 async function startHostMediaAndRTC(session, preferredSourceId = null) {
+  if (isWaylandPortalMode()) {
+    session.mode = 'wayland-portal';
+    const pc = new RTCPeerConnection({ iceServers: state.config.iceServers });
+    session.pc = pc;
+
+    const dc = pc.createDataChannel('remo-data');
+    session.dc = dc;
+    dc.onopen = () => {
+      sendScreensListToPeer(session);
+    };
+    dc.onmessage = (e) => {
+      try {
+        handleHostControlPayload(JSON.parse(e.data));
+      } catch {
+        // ignore
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        sendWS({
+          type: 'signal',
+          targetId: session.peerId,
+          sessionId: session.sessionId,
+          data: { kind: 'ice', candidate: event.candidate }
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (!state.hostSession || state.hostSession.sessionId !== session.sessionId) return;
+      if (pc.connectionState === 'connected') {
+        state.el.incomingPeerMode.textContent = session.unattended
+          ? 'Unattended • Direct P2P (Wayland Portal)'
+          : 'Connected • Direct P2P (Wayland Portal)';
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        state.el.incomingPeerMode.textContent = 'Connected • Relay (Wayland Portal)';
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    sendWS({
+      type: 'signal',
+      targetId: session.peerId,
+      sessionId: session.sessionId,
+      data: { kind: 'offer', sdp: pc.localDescription }
+    });
+
+    const started = await window.remoAPI.startWaylandPortal();
+    if (!started || !started.ok) {
+      toast(`Wayland Portal failed to start: ${started?.error || 'unknown'}`, 'error');
+    }
+    return;
+  }
+
   try {
     const captured = await captureHostStream(Boolean(session.permissions.audio), preferredSourceId);
     session.stream = captured.stream;
@@ -570,6 +696,14 @@ async function handleHostControlPayload(payload) {
 
 async function switchHostScreen(session, sourceId, requestedByViewer = false) {
   if (!session || !session.permissions.view) return;
+  if (session.mode === 'wayland-portal') {
+    const idx = (session.screens || []).findIndex((s) => s.id === sourceId);
+    if (idx < 0) return;
+    await window.remoAPI.switchWaylandStream(idx);
+    const label = session.screens[idx]?.label || `Screen ${idx + 1}`;
+    toast(requestedByViewer ? `Remote switched to ${label}` : `Sharing ${label}`);
+    return;
+  }
   try {
     const captured = await captureHostStream(false, sourceId);
     const newVideoTrack = captured.stream.getVideoTracks()[0];
@@ -625,6 +759,9 @@ function closeHostSession(notifyPeer = true) {
     });
   }
   stopHostFallbackStream(session);
+  if (session.mode === 'wayland-portal') {
+    window.remoAPI.stopWaylandPortal();
+  }
   window.remoAPI.setActiveDisplay(null);
   if (session.stream) {
     session.stream.getTracks().forEach((t) => t.stop());
@@ -805,7 +942,11 @@ async function handleViewerDataPayload(payload) {
     state.el.remoteFallbackImg.classList.remove('hidden');
     state.el.remoteFallbackImg.src = payload.dataUrl;
     state.el.viewerStatusOverlay.classList.add('hidden');
-    state.el.viewerTransportBadge.textContent = 'Relay Fallback';
+    if (state.viewerSession && state.viewerSession.transport === 'Direct P2P') {
+      state.el.viewerTransportBadge.textContent = 'Direct P2P';
+    } else {
+      state.el.viewerTransportBadge.textContent = 'Relay Fallback';
+    }
   } else if (payload.kind === 'clipboard-value') {
     await window.remoAPI.writeClipboard(payload.text);
     toast('Clipboard synced from remote PC.');
@@ -1316,6 +1457,7 @@ function bindEvents() {
   state.el.refreshDiagBtn.addEventListener('click', () => renderDiagnostics());
 
   window.remoAPI.onWindowShowTab((tab) => switchTab(tab));
+  window.remoAPI.onWaylandPortalEvent((msg) => handleWaylandPortalEvent(msg));
 
   bindRemoteInputEvents();
 }
