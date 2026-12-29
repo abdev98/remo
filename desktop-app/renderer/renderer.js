@@ -257,7 +257,7 @@ function formatScreenLabel(src, idx) {
   return src.isPrimary ? `Screen ${num} (Primary)` : `Screen ${num}`;
 }
 
-async function populateScreenSelect(selectEl, selectedId = null, preloadedSources = null) {
+async function populateScreenSelect(selectEl, selectedId = null, preloadedSources = null, includeReselect = false) {
   if (!selectEl) return [];
   let sources = preloadedSources;
   if (!sources) {
@@ -281,6 +281,12 @@ async function populateScreenSelect(selectEl, selectedId = null, preloadedSource
     opt.textContent = formatScreenLabel(s, idx);
     selectEl.appendChild(opt);
   });
+  if (includeReselect) {
+    const opt = document.createElement('option');
+    opt.value = '__reselect__';
+    opt.textContent = 'Change / Pick Screen…';
+    selectEl.appendChild(opt);
+  }
   const target = selectedId && sources.some((s) => s.id === selectedId) ? selectedId : sources[0].id;
   selectEl.value = target;
   return sources;
@@ -301,7 +307,8 @@ function sendScreensListToPeer(session) {
   sendDataToPeer(session, {
     kind: 'screens-list',
     screens: session.screens,
-    activeSourceId: session.activeSourceId || ''
+    activeSourceId: session.activeSourceId || '',
+    allowReselect: session.mode === 'wayland-portal'
   });
 }
 
@@ -404,7 +411,7 @@ async function handleWaylandPortalEvent(msg) {
     }));
     const idx = Number(msg.activeStreamIndex || 0);
     session.activeSourceId = session.screens[idx]?.id || session.screens[0]?.id || '';
-    await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, session.screens);
+    await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, session.screens, true);
     sendScreensListToPeer(session);
     state.el.incomingPeerMode.textContent = session.unattended
       ? 'Unattended • Wayland Portal'
@@ -440,7 +447,7 @@ async function handleWaylandPortalEvent(msg) {
     const idx = Number(msg.activeStreamIndex || 0);
     if (session.screens[idx]) {
       session.activeSourceId = session.screens[idx].id;
-      await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, session.screens);
+      await populateScreenSelect(state.el.hostScreenSelect, session.activeSourceId, session.screens, true);
       sendScreensListToPeer(session);
     }
     return;
@@ -677,9 +684,13 @@ async function handleHostControlPayload(payload) {
 
     case 'get-screens':
       if (session.permissions.view) {
-        const sources = await window.remoAPI.getScreenSources();
-        session.screens = serializeScreensList(sources);
-        sendScreensListToPeer(session);
+        if (session.mode === 'wayland-portal') {
+          sendScreensListToPeer(session);
+        } else {
+          const sources = await window.remoAPI.getScreenSources();
+          session.screens = serializeScreensList(sources);
+          sendScreensListToPeer(session);
+        }
       }
       break;
 
@@ -697,6 +708,13 @@ async function handleHostControlPayload(payload) {
 async function switchHostScreen(session, sourceId, requestedByViewer = false) {
   if (!session || !session.permissions.view) return;
   if (session.mode === 'wayland-portal') {
+    if (sourceId === '__reselect__') {
+      toast('Reopening screen picker on host…');
+      await window.remoAPI.stopWaylandPortal();
+      await window.remoAPI.resetWaylandToken();
+      await window.remoAPI.startWaylandPortal();
+      return;
+    }
     const idx = (session.screens || []).findIndex((s) => s.id === sourceId);
     if (idx < 0) return;
     await window.remoAPI.switchWaylandStream(idx);
@@ -961,12 +979,18 @@ async function handleViewerDataPayload(payload) {
         opt.textContent = s.label || `Screen ${s.index || idx + 1}`;
         sel.appendChild(opt);
       });
+      if (payload.allowReselect) {
+        const opt = document.createElement('option');
+        opt.value = '__reselect__';
+        opt.textContent = 'Change / Pick Screen…';
+        sel.appendChild(opt);
+      }
       if (payload.activeSourceId && screens.some((s) => s.id === payload.activeSourceId)) {
         sel.value = payload.activeSourceId;
       } else {
         sel.value = screens[0].id;
       }
-      sel.disabled = screens.length <= 1;
+      sel.disabled = !payload.allowReselect && screens.length <= 1;
     }
   }
 }
