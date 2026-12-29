@@ -229,10 +229,10 @@ class WaylandPortalHelper:
         }
         if self.sc_version >= 2:
             options["cursor_mode"] = GLib.Variant("u", 2)  # embedded cursor
-        if self.sc_version >= 4:
-            options["persist_mode"] = GLib.Variant("u", 2)
-            if self.restore_token:
-                options["restore_token"] = GLib.Variant("s", self.restore_token)
+        # Note: Do NOT pass persist_mode/restore_token to ScreenCast.SelectSources
+        # on a RemoteDesktop session — xdg-desktop-portal rejects it with
+        # "Remote desktop sessions cannot persist". Persistence is set in
+        # RemoteDesktop.SelectDevices instead.
 
         self._call_portal_request(
             SCREEN_CAST_IFACE,
