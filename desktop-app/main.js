@@ -59,7 +59,7 @@ function defaultConfig() {
   return {
     deviceId: generateDeviceId(),
     deviceName: os.hostname() || 'Remo PC',
-    relayUrl: 'ws://127.0.0.1:8080',
+    relayUrl: 'wss://remo.amiab.tech',
     autoStartLocalRelay: false,
     autoStartOnBoot: false,
     minimizeToTray: true,

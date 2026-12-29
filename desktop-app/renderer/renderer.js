@@ -117,7 +117,7 @@ function connectRelay() {
     state.ws = null;
   }
 
-  const url = state.config.relayUrl || 'ws://127.0.0.1:8080';
+  const url = state.config.relayUrl || 'wss://remo.amiab.tech';
   state.el.homeRelayLabel.textContent = url;
   setRelayStatus('connecting', 'Connecting…');
 
