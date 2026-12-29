@@ -75,12 +75,73 @@ const EVDEV_KEY_MAP = {
   Meta: 125
 };
 
+// Physical keys (KeyboardEvent.code) -> evdev. Needed because "!" or "?" has no
+// keycode of its own: it is Shift plus a physical key.
+const EVDEV_CODE_MAP = {
+  Minus: 12, Equal: 13, BracketLeft: 26, BracketRight: 27, Semicolon: 39, Quote: 40,
+  Backquote: 41, Backslash: 43, Comma: 51, Period: 52, Slash: 53, Space: 57, IntlBackslash: 86,
+  ControlLeft: 29, ShiftLeft: 42, ShiftRight: 54, AltLeft: 56, ControlRight: 97, AltRight: 100,
+  MetaLeft: 125, MetaRight: 126, ContextMenu: 127, PrintScreen: 99, ScrollLock: 70, Pause: 119,
+  NumLock: 69, NumpadMultiply: 55, NumpadSubtract: 74, NumpadAdd: 78, NumpadDecimal: 83,
+  NumpadEnter: 96, NumpadDivide: 98, Numpad7: 71, Numpad8: 72, Numpad9: 73, Numpad4: 75,
+  Numpad5: 76, Numpad6: 77, Numpad1: 79, Numpad2: 80, Numpad3: 81, Numpad0: 82
+};
+
+function eventToEvdev(event) {
+  const code = typeof event.code === 'string' ? event.code : '';
+  if (Object.hasOwn(EVDEV_CODE_MAP, code)) return EVDEV_CODE_MAP[code];
+  const letterOrDigit = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(code);
+  if (letterOrDigit) return EVDEV_KEY_MAP[(letterOrDigit[1] || letterOrDigit[2]).toLowerCase()];
+  if (Object.hasOwn(EVDEV_KEY_MAP, code)) return EVDEV_KEY_MAP[code];
+  const key = typeof event.key === 'string' ? event.key : '';
+  const raw = key.length === 1 ? key.toLowerCase() : key;
+  return Object.hasOwn(EVDEV_KEY_MAP, raw) ? EVDEV_KEY_MAP[raw] : null;
+}
+
+const WIN_CODE_MAP = {
+  Semicolon: 0xba, Equal: 0xbb, Comma: 0xbc, Minus: 0xbd, Period: 0xbe, Slash: 0xbf,
+  Backquote: 0xc0, BracketLeft: 0xdb, Backslash: 0xdc, BracketRight: 0xdd, Quote: 0xde,
+  PrintScreen: 0x2c, ContextMenu: 0x5d
+};
+
+function wheelSteps(delta) {
+  const d = Number(delta) || 0;
+  return d ? Math.max(1, Math.min(10, Math.round(Math.abs(d) / 100))) : 0;
+}
+
 class InputController {
   constructor() {
     this.platform = process.platform;
     this.sessionType = process.env.XDG_SESSION_TYPE || (this.platform === 'win32' ? 'windows' : 'unknown');
     this.backend = this.detectBackend();
     this.psProc = null;
+    this.queue = [];
+    this.toolRunning = false;
+  }
+
+  // Run xdotool/ydotool one at a time: parallel processes finish out of order, which made
+  // the pointer jump back. Waiting moves collapse into the newest position.
+  runTool(tool, args, isMove = false) {
+    const last = this.queue[this.queue.length - 1];
+    if (isMove && last && last.isMove) this.queue.pop();
+    this.queue.push({ tool, args, isMove });
+    this.drainToolQueue();
+  }
+
+  drainToolQueue() {
+    if (this.toolRunning || !this.queue.length) return;
+    const { tool, args } = this.queue.shift();
+    this.toolRunning = true;
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      this.toolRunning = false;
+      this.drainToolQueue();
+    };
+    const child = spawn(tool, args, { stdio: 'ignore', timeout: 2000 });
+    child.on('error', done);
+    child.on('exit', done);
   }
 
   detectBackend() {
@@ -189,17 +250,19 @@ public class DeskLinkInput {
       }
       case 'mouseup': {
         const flag = event.button === 2 ? '0x0010' : event.button === 1 ? '0x0040' : '0x0004';
-        this.runWindowsCommand(`[DeskLinkInput]::mouse_event(${flag}, 0, 0, 0, [UIntPtr]::Zero)`);
+        this.runWindowsCommand(`[DeskLinkInput]::SetCursorPos(${absX}, ${absY}) | Out-Null; [DeskLinkInput]::mouse_event(${flag}, 0, 0, 0, [UIntPtr]::Zero)`);
         break;
       }
       case 'wheel': {
-        const delta = Math.round(-Number(event.deltaY || 0) * 1.2);
-        this.runWindowsCommand(`[DeskLinkInput]::mouse_event(0x0800, 0, 0, ${delta}, [UIntPtr]::Zero)`);
+        const dy = Math.round(-(Number(event.deltaY) || 0) * 1.2);
+        const dx = Math.round((Number(event.deltaX) || 0) * 1.2);
+        if (dy) this.runWindowsCommand(`[DeskLinkInput]::mouse_event(0x0800, 0, 0, ${dy}, [UIntPtr]::Zero)`);
+        if (dx) this.runWindowsCommand(`[DeskLinkInput]::mouse_event(0x01000, 0, 0, ${dx}, [UIntPtr]::Zero)`);
         break;
       }
       case 'keydown':
       case 'keyup': {
-        const vk = this.keyToWinVK(event.key);
+        const vk = this.keyToWinVK(event.key) || this.codeToWinVK(event.code);
         if (!vk) return;
         const flag = event.kind === 'keyup' ? '0x0002' : '0x0000';
         this.runWindowsCommand(`[DeskLinkInput]::keybd_event(${vk}, 0, ${flag}, [UIntPtr]::Zero)`);
@@ -210,9 +273,16 @@ public class DeskLinkInput {
     }
   }
 
+  codeToWinVK(code) {
+    if (typeof code !== 'string') return null;
+    const m = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(code);
+    if (m) return (m[1] || m[2]).charCodeAt(0);
+    return Object.hasOwn(WIN_CODE_MAP, code) ? WIN_CODE_MAP[code] : null;
+  }
+
   keyToWinVK(key) {
     if (!key) return null;
-    if (WIN_VK_MAP[key]) return WIN_VK_MAP[key];
+    if (Object.hasOwn(WIN_VK_MAP, key)) return WIN_VK_MAP[key];
     if (typeof key === 'string' && key.length === 1) {
       const code = key.toUpperCase().charCodeAt(0);
       if ((code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a)) {
@@ -231,18 +301,11 @@ public class DeskLinkInput {
   }
 
   handleXdotool(event, absX, absY) {
-    const run = (args) => {
-      try {
-        const child = spawn('xdotool', args, { stdio: 'ignore' });
-        child.on('error', () => {});
-      } catch {
-        // ignore
-      }
-    };
+    const run = (args, isMove) => this.runTool('xdotool', args, isMove);
 
     switch (event.kind) {
       case 'mousemove':
-        run(['mousemove', String(absX), String(absY)]);
+        run(['mousemove', String(absX), String(absY)], true);
         break;
       case 'mousedown': {
         const btn = event.button === 2 ? '3' : event.button === 1 ? '2' : '1';
@@ -251,17 +314,25 @@ public class DeskLinkInput {
       }
       case 'mouseup': {
         const btn = event.button === 2 ? '3' : event.button === 1 ? '2' : '1';
-        run(['mouseup', btn]);
+        run(['mousemove', String(absX), String(absY), 'mouseup', btn]);
         break;
       }
       case 'wheel': {
-        const btn = Number(event.deltaY || 0) > 0 ? '5' : '4';
-        run(['click', btn]);
+        const v = wheelSteps(event.deltaY);
+        const h = wheelSteps(event.deltaX);
+        if (v) run(['click', '--repeat', String(v), '--delay', '0', event.deltaY > 0 ? '5' : '4']);
+        if (h) run(['click', '--repeat', String(h), '--delay', '0', event.deltaX > 0 ? '7' : '6']);
         break;
       }
       case 'keydown':
       case 'keyup': {
-        const keysym = X11_KEY_MAP[event.key] || (event.key && event.key.length === 1 ? event.key : event.key);
+        // X11 keycode = evdev keycode + 8; a single digit would be read as the digit key
+        const evCode = eventToEvdev(event);
+        const keysym = Object.hasOwn(X11_KEY_MAP, event.key)
+          ? X11_KEY_MAP[event.key]
+          : evCode > 1
+            ? String(evCode + 8)
+            : event.key;
         if (!keysym) return;
         run([event.kind === 'keydown' ? 'keydown' : 'keyup', keysym]);
         break;
@@ -272,18 +343,11 @@ public class DeskLinkInput {
   }
 
   handleYdotool(event, absX, absY) {
-    const run = (args) => {
-      try {
-        const child = spawn('ydotool', args, { stdio: 'ignore' });
-        child.on('error', () => {});
-      } catch {
-        // ignore
-      }
-    };
+    const run = (args, isMove) => this.runTool('ydotool', args, isMove);
 
     switch (event.kind) {
       case 'mousemove':
-        run(['mousemove', '--absolute', '-x', String(absX), '-y', String(absY)]);
+        run(['mousemove', '--absolute', '-x', String(absX), '-y', String(absY)], true);
         break;
       case 'mousedown':
       case 'mouseup': {
@@ -294,14 +358,15 @@ public class DeskLinkInput {
         break;
       }
       case 'wheel': {
-        const dir = Number(event.deltaY || 0) > 0 ? '-1' : '1';
-        run(['mousemove', '--wheel', '-y', dir]);
+        const v = wheelSteps(event.deltaY);
+        const h = wheelSteps(event.deltaX);
+        if (v) run(['mousemove', '--wheel', '-x', '0', '-y', String(event.deltaY > 0 ? -v : v)]);
+        if (h) run(['mousemove', '--wheel', '-x', String(event.deltaX > 0 ? h : -h), '-y', '0']);
         break;
       }
       case 'keydown':
       case 'keyup': {
-        const raw = typeof event.key === 'string' && event.key.length === 1 ? event.key.toLowerCase() : event.key;
-        const evCode = EVDEV_KEY_MAP[raw] || EVDEV_KEY_MAP[event.key];
+        const evCode = eventToEvdev(event);
         if (!evCode) return;
         run(['key', `${evCode}:${event.kind === 'keydown' ? 1 : 0}`]);
         break;
@@ -312,6 +377,7 @@ public class DeskLinkInput {
   }
 
   dispose() {
+    this.queue = [];
     if (this.psProc) {
       try {
         this.psProc.kill();
@@ -323,4 +389,4 @@ public class DeskLinkInput {
   }
 }
 
-module.exports = { InputController };
+module.exports = { InputController, eventToEvdev };

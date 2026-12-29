@@ -22,11 +22,10 @@ contextBridge.exposeInMainWorld('remoAPI', {
   startLocalRelay: () => ipcRenderer.invoke('relay:start-local'),
   stopLocalRelay: () => ipcRenderer.invoke('relay:stop-local'),
   getLocalRelayStatus: () => ipcRenderer.invoke('relay:status'),
-  startWaylandPortal: () => ipcRenderer.invoke('wayland-portal:start'),
+  startWaylandPortal: (forcePicker) => ipcRenderer.invoke('wayland-portal:start', forcePicker),
   pauseWaylandPortal: () => ipcRenderer.invoke('wayland-portal:pause'),
   stopWaylandPortal: () => ipcRenderer.invoke('wayland-portal:stop'),
   switchWaylandStream: (streamIndex) => ipcRenderer.invoke('wayland-portal:switch-stream', streamIndex),
-  resetWaylandToken: () => ipcRenderer.invoke('wayland-portal:reset-token'),
   onWaylandPortalEvent: (cb) => ipcRenderer.on('wayland-portal:event', (_e, msg) => cb(msg)),
   onWindowShowTab: (cb) => ipcRenderer.on('ui:show-tab', (_e, tab) => cb(tab))
 });

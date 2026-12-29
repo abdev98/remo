@@ -645,6 +645,13 @@ input, textarea, select {
   max-height: none;
 }
 
+/* The remote pointer is part of the picture. A small dot shows where the local one is
+   without drawing a second arrow over it. */
+.viewer-stage.controlling #remoteVideo,
+.viewer-stage.controlling #remoteFallbackImg {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='9'%3E%3Ccircle cx='4.5' cy='4.5' r='3' fill='white' stroke='black'/%3E%3C/svg%3E") 4 4, crosshair;
+}
+
 .viewer-status-overlay {
   position: absolute;
   inset: 0;

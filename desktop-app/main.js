@@ -125,7 +125,17 @@ function getIconPath() {
 // --- Auto-start on PC Boot (Ubuntu + Windows) ---
 function getLinuxAutostartPath() {
   const configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  return path.join(configHome, 'autostart', 'remo.desktop');
+  return path.join(configHome, 'autostart', 'remo-desktop.desktop');
+}
+
+// Older versions wrote remo.desktop. The file name decides the app id Wayland stores
+// permissions under, so it has to match the installed remo-desktop.desktop.
+function migrateLinuxAutostart() {
+  if (process.platform !== 'linux' || !app.isPackaged) return;
+  const oldFile = path.join(path.dirname(getLinuxAutostartPath()), 'remo.desktop');
+  if (!fs.existsSync(oldFile)) return;
+  setAutoStart(true);
+  fs.unlinkSync(oldFile);
 }
 
 function setAutoStart(enabled) {
@@ -198,8 +208,12 @@ async function startLocalRelay() {
     return { running: true, port: localRelayPort, ips: getLocalIps() };
   }
   try {
-    const relayModulePath = path.join(__dirname, '..', 'relay-server', 'server.js');
-    if (!fs.existsSync(relayModulePath)) {
+    // Packaged builds carry the relay inside the app; in development it is a sibling folder
+    const relayModulePath = [
+      path.join(__dirname, 'relay-server', 'server.js'),
+      path.join(__dirname, '..', 'relay-server', 'server.js')
+    ].find((p) => fs.existsSync(p));
+    if (!relayModulePath) {
       return { running: false, error: 'Relay server module not found in workspace.' };
     }
     const { createServer } = require(relayModulePath);
@@ -301,7 +315,9 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      // Remo must keep streaming while hidden in the tray
+      backgroundThrottling: false
     }
   });
 
@@ -343,8 +359,8 @@ function registerIpcHandlers() {
 
   ipcMain.handle('password:set', (_e, password) => {
     const clean = String(password || '').trim();
-    if (clean.length < 4) {
-      return { ok: false, error: 'Password must be at least 4 characters.' };
+    if (clean.length < 8) {
+      return { ok: false, error: 'Password must be at least 8 characters.' };
     }
     const cfg = loadConfig();
     const salt = crypto.randomBytes(16).toString('hex');
@@ -364,14 +380,25 @@ function registerIpcHandlers() {
     return { ok: true, hasPassword: false, unattendedEnabled: false };
   });
 
+  // Slow down guessing: 5 wrong passwords lock unattended login, doubling from 1 minute to 1 hour.
+  // The limit is global because a caller can change its device ID freely.
+  let failedLogins = 0;
+  let loginLockedUntil = 0;
+
   ipcMain.handle('password:verify', (_e, password) => {
+    if (Date.now() < loginLockedUntil) return false;
     const cfg = loadConfig();
     if (!cfg.unattendedEnabled || !cfg.passwordSalt || !cfg.passwordHash) {
       return false;
     }
     const candidate = hashPassword(String(password || ''), cfg.passwordSalt);
     try {
-      return crypto.timingSafeEqual(Buffer.from(candidate, 'hex'), Buffer.from(cfg.passwordHash, 'hex'));
+      const ok = crypto.timingSafeEqual(Buffer.from(candidate, 'hex'), Buffer.from(cfg.passwordHash, 'hex'));
+      failedLogins = ok ? 0 : failedLogins + 1;
+      if (failedLogins >= 5) {
+        loginLockedUntil = Date.now() + Math.min(60, 2 ** (failedLogins - 5)) * 60000;
+      }
+      return ok;
     } catch {
       return false;
     }
@@ -379,7 +406,6 @@ function registerIpcHandlers() {
 
   let waylandPortalProc = null;
   let waylandPortalReady = false;
-  let waylandPortalBuf = '';
 
   function resolveWaylandHelperPath() {
     const unpacked = path.join(__dirname.replace('app.asar', 'app.asar.unpacked'), 'wayland-portal-helper.py');
@@ -390,13 +416,17 @@ function registerIpcHandlers() {
   }
 
   function isWaylandPortalAvailable() {
-    if (!isWayland) return false;
-    const helperPath = resolveWaylandHelperPath();
-    if (!helperPath) return false;
+    if (!isWayland || !resolveWaylandHelperPath()) return false;
+    const check = [
+      'import gi',
+      "gi.require_version('Gst','1.0')",
+      'from gi.repository import Gio, GLib, Gst',
+      'Gst.init(None)',
+      "need = ('pipewiresrc','videorate','videoconvert','videoscale','jpegenc','appsink')",
+      'raise SystemExit(0 if all(Gst.ElementFactory.find(n) for n in need) else 1)'
+    ].join('\n');
     try {
-      execFileSync('python3', ['-c', "import gi; gi.require_version('Gst','1.0'); from gi.repository import Gio, GLib, Gst"], {
-        stdio: 'ignore'
-      });
+      execFileSync('python3', ['-c', check], { stdio: 'ignore', timeout: 15000 });
       return true;
     } catch {
       return false;
@@ -417,22 +447,17 @@ function registerIpcHandlers() {
 
   function stopWaylandPortal() {
     waylandPortalReady = false;
-    if (!waylandPortalProc) return;
     const proc = waylandPortalProc;
+    if (!proc) return;
     waylandPortalProc = null;
-    waylandPortalBuf = '';
     try {
       proc.stdin.write(JSON.stringify({ cmd: 'stop' }) + '\n');
     } catch {
       // ignore
     }
-    setTimeout(() => {
-      try {
-        if (!proc.killed) proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    }, 300);
+    const running = () => proc.exitCode === null && proc.signalCode === null;
+    setTimeout(() => running() && proc.kill('SIGTERM'), 300);
+    setTimeout(() => running() && proc.kill('SIGKILL'), 2000);
   }
   stopWaylandPortalFn = stopWaylandPortal;
 
@@ -441,11 +466,19 @@ function registerIpcHandlers() {
     return sendWaylandPortalCmd({ cmd: 'pause' });
   }
 
-  function startWaylandPortal() {
-    // Reuse the active portal session if already approved — zero repeat popup!
-    if (waylandPortalProc && waylandPortalReady && !waylandPortalProc.killed) {
-      sendWaylandPortalCmd({ cmd: 'resume' });
-      return { ok: true, resumed: true };
+  function sendPortalEvent(msg) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('wayland-portal:event', msg);
+    }
+  }
+
+  // forcePicker: show the system picker even though a saved permission exists
+  function startWaylandPortal(forcePicker = false) {
+    if (waylandPortalProc && !forcePicker) {
+      // Reuse the approved session. If the dialog is still open, wait for it
+      // instead of opening a second one.
+      if (waylandPortalReady) sendWaylandPortalCmd({ cmd: 'resume' });
+      return { ok: true };
     }
     stopWaylandPortal();
     const helperPath = resolveWaylandHelperPath();
@@ -454,21 +487,28 @@ function registerIpcHandlers() {
     }
     const cfg = loadConfig();
     const args = [helperPath];
-    if (cfg.waylandRestoreToken) {
+    if (cfg.waylandRestoreToken && !forcePicker) {
       args.push(`--restore-token=${cfg.waylandRestoreToken}`);
     }
-    waylandPortalBuf = '';
-    waylandPortalReady = false;
-    waylandPortalProc = spawn('python3', args, {
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    waylandPortalProc.stdout.on('data', (chunk) => {
-      waylandPortalBuf += chunk.toString('utf8');
-      let nl;
-      while ((nl = waylandPortalBuf.indexOf('\n')) !== -1) {
-        const line = waylandPortalBuf.slice(0, nl).trim();
-        waylandPortalBuf = waylandPortalBuf.slice(nl + 1);
-        if (!line) continue;
+    const proc = spawn('python3', args, { stdio: ['pipe', 'pipe', 'inherit'] });
+    waylandPortalProc = proc;
+    // A replaced helper can still emit events; they must not touch the current one.
+    const isCurrent = () => waylandPortalProc === proc;
+    const onGone = () => {
+      if (!isCurrent()) return;
+      waylandPortalReady = false;
+      waylandPortalProc = null;
+      sendPortalEvent({ type: 'stopped' });
+    };
+
+    let buf = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!isCurrent()) return;
         let msg;
         try {
           msg = JSON.parse(line);
@@ -483,26 +523,29 @@ function registerIpcHandlers() {
               saveConfig({ ...cur, waylandRestoreToken: msg.restoreToken });
             }
           }
-        } else if (msg.type === 'error') {
-          waylandPortalReady = false;
+          // Never hand the token to the page
+          msg.permissionSaved = Boolean(msg.restoreToken);
+          delete msg.restoreToken;
         }
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('wayland-portal:event', msg);
-        }
+        sendPortalEvent(msg);
       }
     });
-    waylandPortalProc.on('exit', () => {
-      waylandPortalReady = false;
-      waylandPortalProc = null;
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('wayland-portal:event', { type: 'stopped' });
-      }
-    });
+    proc.stdin.on('error', () => {});
+    proc.on('error', onGone);
+    proc.on('exit', onGone);
     return { ok: true };
   }
 
   ipcMain.handle('system:diagnostics', () => {
     const diag = inputController.getDiagnostics();
+    if (waylandPortalAvailable) {
+      // The portal handles input itself, so ydotool is not needed
+      Object.assign(diag, { inputBackend: 'wayland-portal', inputReady: true, hints: [] });
+    } else if (isWayland) {
+      diag.hints.unshift(
+        'To stop repeated screen-share popups, install: sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good'
+      );
+    }
     const cfg = loadConfig();
     return {
       ...diag,
@@ -516,7 +559,7 @@ function registerIpcHandlers() {
     };
   });
 
-  ipcMain.handle('wayland-portal:start', () => startWaylandPortal());
+  ipcMain.handle('wayland-portal:start', (_e, forcePicker) => startWaylandPortal(forcePicker === true));
   ipcMain.handle('wayland-portal:pause', () => pauseWaylandPortal());
   ipcMain.handle('wayland-portal:stop', () => {
     stopWaylandPortal();
@@ -524,11 +567,6 @@ function registerIpcHandlers() {
   });
   ipcMain.handle('wayland-portal:switch-stream', (_e, streamIndex) => {
     return sendWaylandPortalCmd({ cmd: 'switch_stream', streamIndex: Number(streamIndex || 0) });
-  });
-  ipcMain.handle('wayland-portal:reset-token', () => {
-    const cfg = loadConfig();
-    saveConfig({ ...cfg, waylandRestoreToken: null });
-    return true;
   });
 
   let activeDisplayId = null;
@@ -661,7 +699,10 @@ function registerIpcHandlers() {
 
   ipcMain.handle('autostart:set', (_e, enabled) => ({ ok: setAutoStart(enabled), enabled: getAutoStart() }));
   ipcMain.handle('autostart:get', () => ({ enabled: getAutoStart() }));
-  ipcMain.handle('shell:open-external', (_e, url) => shell.openExternal(url));
+  ipcMain.handle('shell:open-external', (_e, url) => {
+    if (/^https?:\/\//i.test(String(url))) return shell.openExternal(url);
+    return undefined;
+  });
   ipcMain.handle('relay:start-local', () => startLocalRelay());
   ipcMain.handle('relay:stop-local', () => stopLocalRelay());
   ipcMain.handle('relay:status', () => ({
@@ -684,8 +725,11 @@ if (!singleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    // The default menu would act on Ctrl+W / Ctrl+R / Ctrl+Q instead of sending them to the remote PC
+    if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     inputController = new InputController();
     registerIpcHandlers();
+    migrateLinuxAutostart();
 
     const cfg = loadConfig();
     if (cfg.autoStartLocalRelay) {

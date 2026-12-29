@@ -4,78 +4,98 @@ on:
   push:
     branches: [ main, master ]
     tags: [ 'v*' ]
+    # Documentation or relay deployment changes do not need new installers
+    paths:
+      - 'desktop-app/**'
+      - 'relay-server/server.js'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# A newer push cancels the build it replaces; release tags always finish
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  build:
+    name: Build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            release: --win nsis portable
+            quick: --win portable
+          - name: Linux
+            os: ubuntu-latest
+            release: --linux AppImage deb
+            quick: --linux deb
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: desktop-app
+        shell: bash
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: desktop-app/package-lock.json
 
-      - name: Install desktop app dependencies
-        working-directory: desktop-app
-        run: npm install
-
-      - name: Build Windows executables (NSIS & Portable)
-        working-directory: desktop-app
-        run: npm run build:win -- --publish never
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+      # Electron and the packaging tools are about 200 MB of downloads
+      - uses: actions/cache@v4
         with:
-          name: Remo-Windows
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-${{ runner.os }}-${{ hashFiles('desktop-app/package-lock.json') }}
+
+      - run: npm ci --prefer-offline --no-audit --no-fund
+
+      - run: npm test
+
+      # Pushes build one uncompressed package per system for testing.
+      # Tags and manual runs build every package with full compression.
+      - name: Build
+        env:
+          FULL: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [ "$FULL" = "true" ]; then
+            npx electron-builder ${{ matrix.release }} --publish never
+          else
+            npx electron-builder ${{ matrix.quick }} --publish never -c.compression=store
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Remo-${{ matrix.name }}
+          compression-level: 0
+          retention-days: 14
           path: |
             desktop-app/dist/*.exe
-            desktop-app/dist/*.blockmap
-
-  build-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install desktop app dependencies
-        working-directory: desktop-app
-        run: npm install
-
-      - name: Build Linux packages (AppImage & deb)
-        working-directory: desktop-app
-        run: npm run build:linux -- --publish never
-
-      - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Remo-Linux
-          path: |
             desktop-app/dist/*.AppImage
             desktop-app/dist/*.deb
 
   release:
-    needs: [build-windows, build-linux]
+    needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/Remo-Windows/*.exe

@@ -87,11 +87,13 @@ npm run app
 
 Remo automatically checks your display server in **Settings → System Diagnostics**.
 
-- **Ubuntu Wayland (default on modern Ubuntu)**:
+- **Ubuntu Wayland (default on modern Ubuntu)**: Remo uses the desktop portal for both screen and input.
+  Installing the `.deb` with `sudo apt install ./Remo-*.deb` adds what it needs. For the AppImage or development:
   ```bash
-  sudo apt update && sudo apt install -y ydotool
-  sudo systemctl enable --now ydotool
+  sudo apt install -y python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good
   ```
+  Then open **Settings → System Diagnostics → Allow Screen Sharing Once** and turn on "remember" and remote
+  interaction in the system dialog. Later connections reuse that permission without asking.
 - **Ubuntu X11**:
   ```bash
   sudo apt update && sudo apt install -y xdotool
@@ -160,6 +162,15 @@ npm run build:linux
 
 # Windows (run on a Windows machine)
 npm run build:win
+```
+
+A push builds one uncompressed test package per system (portable `.exe` and `.deb`). Tags and manual runs
+(**Actions → Run workflow**) build every package with full compression.
+
+For the fastest Linux test build, build on your own machine:
+
+```bash
+cd desktop-app && npx electron-builder --linux deb --publish never -c.compression=store
 ```
 
 ---

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src * ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'; connect-src ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:;" />
   <title>Remo — Remote Desktop</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -12,7 +12,7 @@
     <!-- Top Header / Navigation -->
     <header class="topbar">
       <div class="brand">
-        <img src="../assets/icon.png" alt="Remo" class="brand-icon" onerror="this.style.display='none'" />
+        <img src="../assets/icon.png" alt="Remo" class="brand-icon" />
         <div class="brand-text">
           <span class="brand-name">Remo</span>
           <span class="brand-tag">Remote Desktop</span>
@@ -212,7 +212,7 @@
             <div class="password-box">
               <label class="field">
                 <span>Set / Change Unattended Password</span>
-                <input type="password" id="settingNewPassword" placeholder="Minimum 4 characters" />
+                <input type="password" id="settingNewPassword" placeholder="Minimum 8 characters" />
               </label>
               <div class="preset-row">
                 <button class="btn btn-primary btn-sm" id="savePasswordBtn">Set Password</button>
@@ -250,6 +250,7 @@
             </div>
             <div class="diag-grid" id="diagnosticsGrid"></div>
             <div class="diag-hints" id="diagnosticsHints"></div>
+            <button class="btn btn-secondary btn-sm hidden" id="waylandSetupBtn">Allow Screen Sharing Once (Wayland)</button>
           </div>
         </div>
       </section>
@@ -303,7 +304,7 @@
         <p class="muted" id="reqPeerMeta">ID: --- --- ---</p>
 
         <div class="divider"></div>
-        <label class="field" style="margin-bottom:12px;">
+        <label class="field" id="reqScreenField" style="margin-bottom:12px;">
           <span class="eyebrow" style="margin-bottom:4px;">SCREEN TO SHARE</span>
           <select id="reqScreenSelect" class="toolbar-select" style="width:100%; padding:8px 10px;">
             <option value="">Screen 1 (Default)</option>

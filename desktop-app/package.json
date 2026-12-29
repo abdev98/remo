@@ -10,7 +10,8 @@
     "start": "electron .",
     "build:linux": "electron-builder --linux AppImage deb",
     "build:win": "electron-builder --win nsis portable",
-    "build:all": "electron-builder --linux --win"
+    "build:all": "electron-builder --linux --win",
+    "test": "node --test"
   },
   "dependencies": {
     "ws": "^8.18.0"
@@ -32,7 +33,14 @@
       "wayland-portal-helper.py",
       "renderer/**/*",
       "assets/**/*",
-      "package.json"
+      "package.json",
+      {
+        "from": "../relay-server",
+        "to": "relay-server",
+        "filter": [
+          "server.js"
+        ]
+      }
     ],
     "asarUnpack": [
       "wayland-portal-helper.py"
@@ -42,11 +50,15 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         },
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },
@@ -63,11 +75,25 @@
     },
     "linux": {
       "icon": "assets/icon.png",
-      "target": ["AppImage", "deb"],
+      "target": [
+        "AppImage",
+        "deb"
+      ],
       "category": "Network",
       "maintainer": "mdabdullah98 <abdullah.md@seu.edu.bd>",
       "artifactName": "${productName}-${version}-${arch}.${ext}",
       "synopsis": "Lightweight remote desktop alternative to AnyDesk"
+    },
+    "deb": {
+      "recommends": [
+        "libappindicator3-1",
+        "python3-gi",
+        "gir1.2-gstreamer-1.0",
+        "gir1.2-gst-plugins-base-1.0",
+        "gstreamer1.0-pipewire",
+        "gstreamer1.0-plugins-base",
+        "gstreamer1.0-plugins-good"
+      ]
     }
   }
 }

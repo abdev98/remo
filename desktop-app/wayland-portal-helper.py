@@ -21,6 +21,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst
 
+APP_ID = "remo-desktop"  # name of the installed .desktop file
 PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
 PORTAL_OBJ_PATH = "/org/freedesktop/portal/desktop"
 REMOTE_DESKTOP_IFACE = "org.freedesktop.portal.RemoteDesktop"
@@ -45,6 +46,38 @@ EVDEV_KEY_MAP = {
     "End": 107, "ArrowDown": 108, "PageDown": 109, "Insert": 110, "Delete": 111,
     "Meta": 125,
 }
+
+# Physical keys (KeyboardEvent.code). Preferred over the typed character, because
+# "!" or "?" has no keycode of its own: it is Shift plus a physical key.
+EVDEV_CODE_MAP = {
+    "Minus": 12, "Equal": 13, "BracketLeft": 26, "BracketRight": 27, "Semicolon": 39,
+    "Quote": 40, "Backquote": 41, "Backslash": 43, "Comma": 51, "Period": 52, "Slash": 53,
+    "Space": 57, "IntlBackslash": 86, "ControlLeft": 29, "ShiftLeft": 42, "ShiftRight": 54,
+    "AltLeft": 56, "ControlRight": 97, "AltRight": 100, "MetaLeft": 125, "MetaRight": 126,
+    "ContextMenu": 127, "PrintScreen": 99, "ScrollLock": 70, "Pause": 119, "NumLock": 69,
+    "NumpadMultiply": 55, "NumpadSubtract": 74, "NumpadAdd": 78, "NumpadDecimal": 83,
+    "NumpadEnter": 96, "NumpadDivide": 98,
+    "Numpad7": 71, "Numpad8": 72, "Numpad9": 73, "Numpad4": 75, "Numpad5": 76,
+    "Numpad6": 77, "Numpad1": 79, "Numpad2": 80, "Numpad3": 81, "Numpad0": 82,
+}
+
+
+def key_event_to_evdev(ev):
+    code = ev.get("code")
+    if isinstance(code, str) and code:
+        if code in EVDEV_CODE_MAP:
+            return EVDEV_CODE_MAP[code]
+        if len(code) == 4 and code.startswith("Key"):
+            return EVDEV_KEY_MAP.get(code[3].lower())
+        if len(code) == 6 and code.startswith("Digit"):
+            return EVDEV_KEY_MAP.get(code[5])
+        if code in EVDEV_KEY_MAP:
+            return EVDEV_KEY_MAP[code]
+    key = ev.get("key")
+    if not isinstance(key, str):
+        return None
+    return EVDEV_KEY_MAP.get(key.lower() if len(key) == 1 else key)
+
 
 # evdev mouse button codes
 BTN_LEFT = 272
@@ -72,23 +105,27 @@ def log_err(msg):
         pass
 
 
+def is_pointer_move(msg):
+    event = msg.get("event")
+    return msg.get("cmd") == "input" and isinstance(event, dict) and event.get("kind") == "mousemove"
+
+
 def make_token(prefix="remo"):
     return f"{prefix}_{int(time.time() * 1000)}_{random.randint(1000, 99999)}"
 
 
 class WaylandPortalHelper:
-    def __init__(self, restore_token=None, max_width=1280, fps=12, quality=62):
+    def __init__(self, restore_token=None, max_width=1920, fps=24, quality=80):
         self.restore_token = restore_token or None
         self.max_width = max_width
         self.fps = fps
         self.quality = quality
-        self.min_frame_interval = 1.0 / max(1, fps)
-        self.last_frame_ts = 0.0
 
         self.loop = GLib.MainLoop()
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.sender_name = self.bus.get_unique_name()[1:].replace(".", "_")
 
+        self._register_app_id()  # must be the first portal call on this connection
         self.rd_version = self._get_iface_version(REMOTE_DESKTOP_IFACE)
         self.sc_version = self._get_iface_version(SCREEN_CAST_IFACE)
 
@@ -99,6 +136,24 @@ class WaylandPortalHelper:
         self.pipeline = None
         self.stopping = False
         self._stdin_buf = ""
+
+    def _register_app_id(self):
+        """Saved permissions belong to an app id. Without this the id depends on how Remo
+        was launched (menu, autostart, terminal), and a different id prompts again."""
+        try:
+            self.bus.call_sync(
+                PORTAL_BUS_NAME,
+                PORTAL_OBJ_PATH,
+                "org.freedesktop.host.portal.Registry",
+                "Register",
+                GLib.Variant("(sa{sv})", (APP_ID, {})),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+        except Exception as exc:
+            log_err(f"app id not registered (portal will detect it): {exc}")
 
     def _get_iface_version(self, iface):
         try:
@@ -296,24 +351,7 @@ class WaylandPortalHelper:
             self.shutdown()
             return
 
-        # Open PipeWire remote FD
-        try:
-            res, fd_list = self.bus.call_with_unix_fd_list_sync(
-                PORTAL_BUS_NAME,
-                PORTAL_OBJ_PATH,
-                SCREEN_CAST_IFACE,
-                "OpenPipeWireRemote",
-                GLib.Variant("(oa{sv})", (self.session_handle, {})),
-                None,
-                Gio.DBusCallFlags.NONE,
-                -1,
-                None,
-                None,
-            )
-            fd_index = res.unpack()[0]
-            self.pipewire_fd = fd_list.get(fd_index)
-        except Exception as exc:
-            emit({"type": "error", "message": f"OpenPipeWireRemote failed: {exc}"})
+        if not self._open_pipewire_remote():
             self.shutdown()
             return
 
@@ -330,9 +368,44 @@ class WaylandPortalHelper:
 
         self._start_pipeline(self.active_stream_idx)
 
+    def _open_pipewire_remote(self):
+        self._close_pipewire_remote()
+        try:
+            res, fd_list = self.bus.call_with_unix_fd_list_sync(
+                PORTAL_BUS_NAME,
+                PORTAL_OBJ_PATH,
+                SCREEN_CAST_IFACE,
+                "OpenPipeWireRemote",
+                GLib.Variant("(oa{sv})", (self.session_handle, {})),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+                None,
+            )
+            fd_index = res.unpack()[0]
+            self.pipewire_fd = fd_list.get(fd_index)
+            return True
+        except Exception as exc:
+            emit({"type": "error", "message": f"OpenPipeWireRemote failed: {exc}"})
+            return False
+
+    def _close_pipewire_remote(self):
+        if self.pipewire_fd is not None:
+            try:
+                os.close(self.pipewire_fd)
+            except OSError:
+                pass
+            self.pipewire_fd = None
+
+    def _on_pipeline_error(self, _bus, message):
+        err, _debug = message.parse_error()
+        emit({"type": "error", "message": f"Screen capture failed: {err.message}"})
+
     def _stop_pipeline(self):
         if self.pipeline is not None:
             try:
+                self.pipeline.get_bus().remove_signal_watch()
                 self.pipeline.set_state(Gst.State.NULL)
             except Exception:
                 pass
@@ -340,7 +413,8 @@ class WaylandPortalHelper:
 
     def _start_pipeline(self, stream_idx):
         self._stop_pipeline()
-        if not self.streams or self.pipewire_fd is None:
+        # A PipeWire connection cannot be reused once its pipeline has closed it
+        if not self.streams or not self._open_pipewire_remote():
             return
         if stream_idx < 0 or stream_idx >= len(self.streams):
             stream_idx = 0
@@ -356,6 +430,7 @@ class WaylandPortalHelper:
 
         pipe_str = (
             f"pipewiresrc fd={self.pipewire_fd} path={node_id} do-timestamp=true keepalive-time=1000 "
+            f"! videorate drop-only=true max-rate={self.fps} "
             f"! videoconvert "
             f"! videoscale "
             f"! video/x-raw,width={out_w},height={out_h} "
@@ -366,6 +441,9 @@ class WaylandPortalHelper:
             self.pipeline = Gst.parse_launch(pipe_str)
             sink = self.pipeline.get_by_name("sink")
             sink.connect("new-sample", self._on_new_sample, stream_idx, out_w, out_h)
+            bus = self.pipeline.get_bus()
+            bus.add_signal_watch()
+            bus.connect("message::error", self._on_pipeline_error)
             self.pipeline.set_state(Gst.State.PLAYING)
         except Exception as exc:
             emit({"type": "error", "message": f"GStreamer pipeline error: {exc}"})
@@ -374,11 +452,6 @@ class WaylandPortalHelper:
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
-
-        now = time.monotonic()
-        if (now - self.last_frame_ts) < self.min_frame_interval:
-            return Gst.FlowReturn.OK
-        self.last_frame_ts = now
 
         buf = sample.get_buffer()
         ok, map_info = buf.map(Gst.MapFlags.READ)
@@ -399,93 +472,64 @@ class WaylandPortalHelper:
             buf.unmap(map_info)
         return Gst.FlowReturn.OK
 
+    def _notify(self, method, signature, *args):
+        # Fire-and-forget: calls on one connection stay in order, and not waiting for a
+        # reply keeps the pointer responsive while frames are being captured.
+        self.bus.call(
+            PORTAL_BUS_NAME,
+            PORTAL_OBJ_PATH,
+            REMOTE_DESKTOP_IFACE,
+            method,
+            GLib.Variant(signature, (self.session_handle, {}, *args)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+            self._on_notify_done,
+            method,
+        )
+
+    def _on_notify_done(self, bus, result, method):
+        try:
+            bus.call_finish(result)
+        except Exception as exc:
+            log_err(f"{method} failed: {exc}")
+
+    def _move_pointer(self, ev):
+        if "nx" not in ev or "ny" not in ev:
+            return
+        stream = self.streams[self.active_stream_idx]
+        nx = max(0.0, min(1.0, float(ev["nx"])))
+        ny = max(0.0, min(1.0, float(ev["ny"])))
+        # Stay inside the stream: x == width is outside and gets rejected.
+        x = min(nx * stream["width"], stream["width"] - 1)
+        y = min(ny * stream["height"], stream["height"] - 1)
+        self._notify("NotifyPointerMotionAbsolute", "(oa{sv}udd)", stream["node_id"], x, y)
+
     def _handle_input(self, ev):
         if not self.session_handle or not self.streams or not isinstance(ev, dict):
             return
         kind = ev.get("kind")
-        stream = self.streams[self.active_stream_idx]
-        node_id = int(stream["node_id"])
-        w = max(1, int(stream["width"]))
-        h = max(1, int(stream["height"]))
-
         try:
             if kind == "mousemove":
-                nx = max(0.0, min(1.0, float(ev.get("nx", 0.0))))
-                ny = max(0.0, min(1.0, float(ev.get("ny", 0.0))))
-                self.bus.call_sync(
-                    PORTAL_BUS_NAME,
-                    PORTAL_OBJ_PATH,
-                    REMOTE_DESKTOP_IFACE,
-                    "NotifyPointerMotionAbsolute",
-                    GLib.Variant("(oa{sv}udd)", (self.session_handle, {}, node_id, nx * w, ny * h)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    -1,
-                    None,
-                )
+                self._move_pointer(ev)
             elif kind in ("mousedown", "mouseup"):
-                nx = max(0.0, min(1.0, float(ev.get("nx", 0.0))))
-                ny = max(0.0, min(1.0, float(ev.get("ny", 0.0))))
-                if kind == "mousedown":
-                    self.bus.call_sync(
-                        PORTAL_BUS_NAME,
-                        PORTAL_OBJ_PATH,
-                        REMOTE_DESKTOP_IFACE,
-                        "NotifyPointerMotionAbsolute",
-                        GLib.Variant("(oa{sv}udd)", (self.session_handle, {}, node_id, nx * w, ny * h)),
-                        None,
-                        Gio.DBusCallFlags.NONE,
-                        -1,
-                        None,
-                    )
-                btn_idx = int(ev.get("button", 0))
-                btn_code = BTN_RIGHT if btn_idx == 2 else (BTN_MIDDLE if btn_idx == 1 else BTN_LEFT)
-                state = 1 if kind == "mousedown" else 0
-                self.bus.call_sync(
-                    PORTAL_BUS_NAME,
-                    PORTAL_OBJ_PATH,
-                    REMOTE_DESKTOP_IFACE,
-                    "NotifyPointerButton",
-                    GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, btn_code, state)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    -1,
-                    None,
-                )
+                self._move_pointer(ev)
+                btn_code = {1: BTN_MIDDLE, 2: BTN_RIGHT}.get(int(ev.get("button", 0)), BTN_LEFT)
+                self._notify("NotifyPointerButton", "(oa{sv}iu)", btn_code, 1 if kind == "mousedown" else 0)
             elif kind == "wheel":
-                delta_y = float(ev.get("deltaY", 0.0))
-                steps = -1 if delta_y > 0 else 1
-                self.bus.call_sync(
-                    PORTAL_BUS_NAME,
-                    PORTAL_OBJ_PATH,
-                    REMOTE_DESKTOP_IFACE,
-                    "NotifyPointerAxisDiscrete",
-                    GLib.Variant("(oa{sv}ui)", (self.session_handle, {}, 0, steps)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    -1,
-                    None,
-                )
+                # Portal axis 0 = vertical (positive scrolls down), 1 = horizontal
+                for axis, name in ((0, "deltaY"), (1, "deltaX")):
+                    delta = float(ev.get(name) or 0.0)
+                    if delta:
+                        steps = max(1, min(10, round(abs(delta) / 100)))
+                        self._notify(
+                            "NotifyPointerAxisDiscrete", "(oa{sv}ui)", axis, steps if delta > 0 else -steps
+                        )
             elif kind in ("keydown", "keyup"):
-                key = ev.get("key")
-                if not isinstance(key, str):
-                    return
-                raw = key.lower() if len(key) == 1 else key
-                evcode = EVDEV_KEY_MAP.get(raw) or EVDEV_KEY_MAP.get(key)
-                if not evcode:
-                    return
-                state = 1 if kind == "keydown" else 0
-                self.bus.call_sync(
-                    PORTAL_BUS_NAME,
-                    PORTAL_OBJ_PATH,
-                    REMOTE_DESKTOP_IFACE,
-                    "NotifyKeyboardKeycode",
-                    GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, evcode, state)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    -1,
-                    None,
-                )
+                evcode = key_event_to_evdev(ev)
+                if evcode:
+                    self._notify("NotifyKeyboardKeycode", "(oa{sv}iu)", evcode, 1 if kind == "keydown" else 0)
         except Exception as exc:
             log_err(f"input error ({kind}): {exc}")
 
@@ -503,15 +547,22 @@ class WaylandPortalHelper:
             return False
 
         self._stdin_buf += chunk
-        while "\n" in self._stdin_buf:
-            line, self._stdin_buf = self._stdin_buf.split("\n", 1)
-            line = line.strip()
-            if not line:
-                continue
+        *lines, self._stdin_buf = self._stdin_buf.split("\n")
+        messages = []
+        for line in lines:
             try:
                 msg = json.loads(line)
-            except Exception:
+            except ValueError:
                 continue
+            if not isinstance(msg, dict):
+                continue
+            # If moves piled up, only the newest position matters
+            if messages and is_pointer_move(msg) and is_pointer_move(messages[-1]):
+                messages[-1] = msg
+            else:
+                messages.append(msg)
+
+        for msg in messages:
             cmd = msg.get("cmd")
             if cmd == "input":
                 self._handle_input(msg.get("event"))
@@ -523,7 +574,7 @@ class WaylandPortalHelper:
                 self._stop_pipeline()
                 emit({"type": "paused"})
             elif cmd == "resume":
-                if self.streams and self.pipewire_fd is not None:
+                if self.streams:
                     emit(
                         {
                             "type": "ready",
@@ -562,12 +613,7 @@ class WaylandPortalHelper:
             except Exception:
                 pass
             self.session_handle = None
-        if self.pipewire_fd is not None:
-            try:
-                os.close(self.pipewire_fd)
-            except Exception:
-                pass
-            self.pipewire_fd = None
+        self._close_pipewire_remote()
         if self.loop.is_running():
             self.loop.quit()
 
