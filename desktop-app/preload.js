@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('remoAPI', {
   stopLocalRelay: () => ipcRenderer.invoke('relay:stop-local'),
   getLocalRelayStatus: () => ipcRenderer.invoke('relay:status'),
   startWaylandPortal: () => ipcRenderer.invoke('wayland-portal:start'),
+  pauseWaylandPortal: () => ipcRenderer.invoke('wayland-portal:pause'),
   stopWaylandPortal: () => ipcRenderer.invoke('wayland-portal:stop'),
   switchWaylandStream: (streamIndex) => ipcRenderer.invoke('wayland-portal:switch-stream', streamIndex),
   resetWaylandToken: () => ipcRenderer.invoke('wayland-portal:reset-token'),

@@ -409,7 +409,7 @@ async function handleWaylandPortalEvent(msg) {
     state.el.incomingPeerMode.textContent = session.unattended
       ? 'Unattended • Wayland Portal'
       : 'Connected • Wayland Portal';
-    if (msg.restoreToken) {
+    if (msg.restoreToken && !msg.resumed) {
       toast('Wayland permission saved — future connections will auto-connect!');
     }
     return;
@@ -760,7 +760,7 @@ function closeHostSession(notifyPeer = true) {
   }
   stopHostFallbackStream(session);
   if (session.mode === 'wayland-portal') {
-    window.remoAPI.stopWaylandPortal();
+    window.remoAPI.pauseWaylandPortal();
   }
   window.remoAPI.setActiveDisplay(null);
   if (session.stream) {
@@ -1018,9 +1018,38 @@ function bindRemoteInputEvents() {
   const getNormalizedCoords = (e, target) => {
     const rect = target.getBoundingClientRect();
     if (!rect.width || !rect.height) return { nx: 0, ny: 0 };
+
+    // Account for `object-fit: contain` letterboxing/pillarboxing so local & remote cursors align 1:1
+    const isVideo = target.tagName === 'VIDEO';
+    const mediaW = isVideo ? target.videoWidth : target.naturalWidth;
+    const mediaH = isVideo ? target.videoHeight : target.naturalHeight;
+
+    let renderW = rect.width;
+    let renderH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    if (mediaW > 0 && mediaH > 0 && (!state.viewerSession || state.viewerSession.fitMode)) {
+      const mediaRatio = mediaW / mediaH;
+      const elemRatio = rect.width / rect.height;
+      if (mediaRatio > elemRatio) {
+        // Horizontal fit — black bars on top & bottom
+        renderW = rect.width;
+        renderH = rect.width / mediaRatio;
+        offsetX = 0;
+        offsetY = (rect.height - renderH) / 2;
+      } else {
+        // Vertical fit — black bars on left & right
+        renderH = rect.height;
+        renderW = rect.height * mediaRatio;
+        offsetX = (rect.width - renderW) / 2;
+        offsetY = 0;
+      }
+    }
+
     return {
-      nx: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      ny: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+      nx: Math.max(0, Math.min(1, (e.clientX - rect.left - offsetX) / renderW)),
+      ny: Math.max(0, Math.min(1, (e.clientY - rect.top - offsetY) / renderH))
     };
   };
 
@@ -1035,7 +1064,7 @@ function bindRemoteInputEvents() {
   [state.el.remoteVideo, state.el.remoteFallbackImg].forEach((surface) => {
     surface.addEventListener('mousemove', (e) => {
       const now = Date.now();
-      if (now - lastMoveTs < 25) return;
+      if (now - lastMoveTs < 12) return;
       lastMoveTs = now;
       const { nx, ny } = getNormalizedCoords(e, surface);
       sendInput({ kind: 'mousemove', nx, ny });

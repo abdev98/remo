@@ -519,6 +519,23 @@ class WaylandPortalHelper:
                 idx = int(msg.get("streamIndex", 0))
                 self._start_pipeline(idx)
                 emit({"type": "stream-changed", "activeStreamIndex": self.active_stream_idx})
+            elif cmd == "pause":
+                self._stop_pipeline()
+                emit({"type": "paused"})
+            elif cmd == "resume":
+                if self.streams and self.pipewire_fd is not None:
+                    emit(
+                        {
+                            "type": "ready",
+                            "restoreToken": self.restore_token,
+                            "streams": self.streams,
+                            "activeStreamIndex": self.active_stream_idx,
+                            "resumed": True,
+                        }
+                    )
+                    self._start_pipeline(self.active_stream_idx)
+                else:
+                    self.start()
             elif cmd == "stop":
                 self.shutdown()
                 return False

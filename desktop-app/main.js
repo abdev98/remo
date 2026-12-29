@@ -436,7 +436,17 @@ function registerIpcHandlers() {
   }
   stopWaylandPortalFn = stopWaylandPortal;
 
+  function pauseWaylandPortal() {
+    if (!waylandPortalProc || !waylandPortalReady) return false;
+    return sendWaylandPortalCmd({ cmd: 'pause' });
+  }
+
   function startWaylandPortal() {
+    // Reuse the active portal session if already approved — zero repeat popup!
+    if (waylandPortalProc && waylandPortalReady && !waylandPortalProc.killed) {
+      sendWaylandPortalCmd({ cmd: 'resume' });
+      return { ok: true, resumed: true };
+    }
     stopWaylandPortal();
     const helperPath = resolveWaylandHelperPath();
     if (!helperPath) {
@@ -507,6 +517,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('wayland-portal:start', () => startWaylandPortal());
+  ipcMain.handle('wayland-portal:pause', () => pauseWaylandPortal());
   ipcMain.handle('wayland-portal:stop', () => {
     stopWaylandPortal();
     return true;
