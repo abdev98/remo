@@ -1,6 +1,6 @@
 {
   "name": "remo-desktop",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Remo — Lightweight cross-platform remote desktop (Ubuntu Wayland/X11 & Windows)",
   "main": "main.js",
   "author": "mdabdullah98",

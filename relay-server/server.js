@@ -5,9 +5,9 @@ const crypto = require('crypto');
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MB for file chunks / relay frames
-const HEARTBEAT_INTERVAL_MS = 25000;
+const HEARTBEAT_INTERVAL_MS = 10000;
 
-// Map<deviceId, { ws, deviceId, name, platform, connectedAt, isAlive, activePeers: Set<string> }>
+// Map<deviceId, { ws, deviceId, name, platform, connectedAt, activePeers: Set<string>, requests: Map<deviceId, sessionId> }>
 const peers = new Map();
 
 function normalizeId(raw) {
@@ -20,6 +20,19 @@ function safeSend(ws, obj) {
     return true;
   }
   return false;
+}
+
+// Requests that a lost device never answered: tell the senders, so that they can ask again
+function returnRequests(entry) {
+  for (const [requesterId, sessionId] of entry.requests) {
+    safeSend(peers.get(requesterId)?.ws, {
+      type: 'peer-offline',
+      targetId: entry.deviceId,
+      sessionId,
+      message: 'Target device lost its connection.'
+    });
+  }
+  entry.requests.clear();
 }
 
 function createServer() {
@@ -70,6 +83,7 @@ function createServer() {
     });
 
     ws.on('message', (data, isBinary) => {
+      ws.isAlive = true;
       if (isBinary) {
         // Optional raw binary frame forwarding is not used in JSON mode, ignore safely
         return;
@@ -118,8 +132,10 @@ function createServer() {
           name: String(msg.name || 'Remo Device').slice(0, 64),
           platform: String(msg.platform || 'unknown').slice(0, 32),
           connectedAt: Date.now(),
-          activePeers: new Set()
+          activePeers: new Set(),
+          requests: new Map()
         });
+        if (existing) returnRequests(existing);
 
         safeSend(ws, {
           type: 'registered',
@@ -168,6 +184,7 @@ function createServer() {
       switch (msg.type) {
         case 'connect-request': {
           const sessionId = msg.sessionId || crypto.randomBytes(12).toString('hex');
+          target.requests.set(currentId, sessionId);
           safeSend(target.ws, {
             type: 'connect-request',
             sessionId,
@@ -181,6 +198,7 @@ function createServer() {
         }
 
         case 'connect-accept': {
+          sender.requests.delete(targetId);
           sender.activePeers.add(targetId);
           target.activePeers.add(currentId);
           safeSend(target.ws, {
@@ -196,6 +214,7 @@ function createServer() {
         }
 
         case 'connect-reject': {
+          sender.requests.delete(targetId);
           safeSend(target.ws, {
             type: 'connect-reject',
             sessionId: msg.sessionId,
@@ -268,6 +287,7 @@ function createServer() {
           }
         }
         peers.delete(currentId);
+        returnRequests(entry);
       }
     });
 
@@ -285,6 +305,7 @@ function createServer() {
           // ignore
         }
         peers.delete(id);
+        returnRequests(entry);
         continue;
       }
       entry.ws.isAlive = false;

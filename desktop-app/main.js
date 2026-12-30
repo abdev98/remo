@@ -213,6 +213,22 @@ function getLocalIps() {
   return ips;
 }
 
+// Chromium stays silent about a network change while the Tailscale interface is up
+function watchNetwork() {
+  const addresses = () =>
+    Object.entries(os.networkInterfaces())
+      .flatMap(([name, list]) => list.filter((a) => !a.internal && a.family === 'IPv4').map((a) => `${name} ${a.address}`))
+      .sort()
+      .join();
+  let last = addresses();
+  setInterval(() => {
+    const now = addresses();
+    if (now === last) return;
+    last = now;
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('network:changed');
+  }, 2000);
+}
+
 async function startLocalRelay() {
   if (localRelayInstance) {
     return { running: true, port: localRelayPort, ips: getLocalIps() };
@@ -934,6 +950,7 @@ if (!singleInstanceLock) {
 
     createWindow();
     createTray();
+    watchNetwork();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

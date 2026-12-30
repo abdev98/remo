@@ -18,13 +18,15 @@ const REQUEST_TIMEOUT_MS = 60000;
 
 // Changing networks breaks connections for a while. Sessions get this long to recover.
 const SESSION_LOST_MS = 90000;
-const RELAY_SILENT_MS = 45000;
+const RELAY_PING_MS = 5000;
+const RELAY_SILENT_MS = 15000;
+const OFFLINE_WAIT_MS = 45000; // how long a connect attempt waits for a PC that is changing networks
 
 const MAX_FILE_BASE64 = 36 * 1024 * 1024; // 25 MB file, base64 encoded
 const FILE_CHUNK_SIZE = 4 * 1024 * 1024; // relay rejects messages above 16 MB
 
 const state = {
-  pendingConnect: null, // { targetId, sessionId } of the request we sent
+  pendingConnect: null, // { targetId, sessionId, password, startedAt } of the request we sent
   connectTimer: null,
   requestTimer: null,
   statsTimer: null,
@@ -184,8 +186,9 @@ function connectRelay() {
 
   state.ws = ws;
   state.wsConnected = false;
-  // Without a limit an attempt made while offline can hang for minutes
-  const openTimer = setTimeout(() => state.ws === ws && connectRelay(), 70000);
+  // Without a limit an attempt made while offline can hang for minutes. A hosted relay may
+  // need a minute to wake up; one of the user's own PCs answers at once.
+  const openTimer = setTimeout(() => state.ws === ws && connectRelay(), url.startsWith('wss:') ? 70000 : 10000);
 
   ws.onopen = () => {
     clearTimeout(openTimer);
@@ -199,7 +202,7 @@ function connectRelay() {
       platform: `${state.diagnostics.platform} (${state.diagnostics.sessionType})`
     });
 
-    state.pingTimer = setInterval(checkRelayAlive, 15000);
+    state.pingTimer = setInterval(checkRelayAlive, RELAY_PING_MS);
   };
 
   ws.onmessage = async (event) => {
@@ -239,6 +242,8 @@ async function handleRelayMessage(msg) {
       setRelayStatus('online', 'Online');
       checkRecentsOnline();
       if (state.hostSession) restartIce(state.hostSession);
+      // The request or its answer may have been lost with the old line
+      if (state.pendingConnect) sendConnectRequest();
       break;
 
     case 'lookup-result':
@@ -270,7 +275,7 @@ async function handleRelayMessage(msg) {
 
     case 'peer-offline':
       if (state.pendingConnect?.targetId === msg.targetId) {
-        finishConnectAttempt('That device is offline or uses a different relay.');
+        retryConnect();
       }
       // It may only be changing networks
       if (state.viewerSession?.peerId === msg.targetId) expectReturn(state.viewerSession);
@@ -1766,22 +1771,42 @@ function startConnect(targetId) {
   if (targetId === state.config.deviceId) return fail('This is the ID of this PC.');
   if (!state.wsConnected) return fail('Not connected to the relay. Check Settings, then Reconnect.');
 
-  state.pendingConnect = { targetId, sessionId: randomHex(12) };
-  sendWS({
-    type: 'connect-request',
+  state.pendingConnect = {
     targetId,
-    sessionId: state.pendingConnect.sessionId,
-    password: state.el.remotePasswordInput.value || ''
-  });
-  state.el.connectFeedback.textContent = 'Waiting for the other PC to accept…';
+    sessionId: randomHex(12),
+    password: state.el.remotePasswordInput.value || '',
+    startedAt: Date.now()
+  };
+  sendConnectRequest();
   state.el.connectBtn.disabled = true;
   state.el.cancelConnectBtn.classList.remove('hidden');
   clearTimeout(state.connectTimer);
   state.connectTimer = setTimeout(() => finishConnectAttempt('The other PC did not answer.'), REQUEST_TIMEOUT_MS + 5000);
 }
 
+function sendConnectRequest() {
+  clearTimeout(state.retryTimer);
+  const { targetId, sessionId, password } = state.pendingConnect;
+  // When this fails, the request goes out once this PC is registered again
+  if (sendWS({ type: 'connect-request', targetId, sessionId, password })) {
+    state.el.connectFeedback.textContent = 'Waiting for the other PC to accept…';
+  }
+}
+
+// After a network change a PC is missing from the relay until it has reconnected
+function retryConnect() {
+  if (Date.now() - state.pendingConnect.startedAt > OFFLINE_WAIT_MS) {
+    finishConnectAttempt('That PC is not online. Check the ID, that Remo is running there, and that both PCs use the same relay in Settings.');
+    return;
+  }
+  state.el.connectFeedback.textContent = 'That PC is not online yet. Trying again…';
+  clearTimeout(state.retryTimer);
+  state.retryTimer = setTimeout(sendConnectRequest, 3000);
+}
+
 function finishConnectAttempt(message = '') {
   clearTimeout(state.connectTimer);
+  clearTimeout(state.retryTimer);
   state.pendingConnect = null;
   state.el.connectFeedback.textContent = message;
   state.el.connectBtn.disabled = false;
@@ -2266,6 +2291,7 @@ async function init() {
     if (state.el.toggleLocalRelayBtn.offsetParent) refreshLocalRelayStatus();
   }, 5000);
   window.addEventListener('online', probeRelay);
+  window.remoAPI.onNetworkChanged(probeRelay);
   navigator.connection?.addEventListener('change', probeRelay);
   // Quitting should end sessions at once, not after the other side gives up waiting
   window.addEventListener('beforeunload', () => {
