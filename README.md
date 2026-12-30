@@ -124,7 +124,22 @@ unlocked at the PC itself.
 
 To connect between different networks (for example, office Wi-Fi to home PC or mobile hotspot):
 
-### Option A: Deploy Relay Server Free on Render.com (Recommended)
+### Your own PCs: Tailscale (Recommended)
+
+Tailscale gives each PC an address that stays the same on every network, so no public relay is needed.
+
+1. On the PC that stays on, open **Remo → Settings** and click **Set up**. Remo installs Tailscale, opens its sign-in
+   page, allows the relay port on Tailscale only, and becomes the relay. Linux asks for your password once.
+2. Do the same on the other PC and sign in with the same account. Remo finds the first PC by itself.
+
+By hand: install [Tailscale](https://tailscale.com/download) on both PCs, click **Use this PC as the relay** on one, run
+`sudo ufw allow in on tailscale0 to any port 8080 proto tcp` there if it uses `ufw`, and enter the shown address as
+**Relay server** on the other.
+
+Sessions survive a network change: the picture returns once the PC is online again, if that takes less than about
+30 seconds. After a longer gap, connect again.
+
+### Option A: Deploy Relay Server Free on Render.com
 
 1. Push this repo to your GitHub.
 2. Go to [Render](https://render.com) → **New** → **Blueprint** (or **Web Service** pointing to `relay-server/`).

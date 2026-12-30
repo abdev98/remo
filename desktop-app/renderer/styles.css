@@ -136,6 +136,8 @@ h3 { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
 
 .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.setup-text { margin-bottom: 14px; }
+#networkSetupStatus { flex: 1; min-width: 240px; }
 .row-end { justify-content: flex-end; }
 
 /* Controls */

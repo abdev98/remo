@@ -19,6 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
 const { execFile, execFileSync, spawn } = require('child_process');
+const { setUpTailnet } = require('./tailnet');
 const { InputController } = require('./input-control');
 const { installHint, sessionType, systemEnv, isDesktopLocked, setDesktopLocked } = require('./linux-support');
 
@@ -71,6 +72,7 @@ function defaultConfig() {
     minimizeToTray: true,
     unattendedEnabled: false,
     allowRemoteUnlock: false,
+    networkPrepared: false, // Tailscale and the firewall were set up by Remo
     passwordSalt: null,
     passwordHash: null,
     waylandRestoreToken: null,
@@ -225,12 +227,13 @@ async function startLocalRelay() {
       return { running: false, error: 'Relay server module not found in workspace.' };
     }
     const { createServer } = require(relayModulePath);
-    const { server } = createServer();
+    const { server, wss } = createServer();
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(localRelayPort, '0.0.0.0', () => resolve());
     });
     localRelayInstance = server;
+    localRelayInstance.disconnectAll = () => wss.clients.forEach((client) => client.terminate());
     return { running: true, port: localRelayPort, ips: getLocalIps() };
   } catch (err) {
     return { running: false, error: err.message || String(err) };
@@ -241,6 +244,7 @@ async function stopLocalRelay() {
   if (!localRelayInstance) return { running: false };
   await new Promise((resolve) => {
     localRelayInstance.close(() => resolve());
+    localRelayInstance.disconnectAll(); // close() waits for open connections
   });
   localRelayInstance = null;
   return { running: false };
@@ -862,6 +866,41 @@ function registerIpcHandlers() {
   });
   ipcMain.handle('relay:start-local', () => startLocalRelay());
   ipcMain.handle('relay:stop-local', () => stopLocalRelay());
+  // Everything two PCs of the same person need to reach each other from any network
+  let networkSetupRunning = false;
+  ipcMain.handle('network:setup', async () => {
+    if (networkSetupRunning) return { ok: false, error: 'Setup is already running.' };
+    networkSetupRunning = true;
+    try {
+      const { ip, relayIp } = await setUpTailnet({
+        port: localRelayPort,
+        prepared: loadConfig().networkPrepared,
+        onStep: (text) => mainWindow?.webContents.send('network:step', text),
+        openUrl: (url) => shell.openExternal(url)
+      });
+      saveConfig({ ...loadConfig(), networkPrepared: true });
+      // If both PCs run a relay, the lower address wins, so that both sides agree
+      const usePeer = relayIp && !(localRelayInstance && ip < relayIp);
+      if (usePeer) {
+        await stopLocalRelay();
+      } else {
+        const relay = await startLocalRelay();
+        if (!relay.running) throw new Error(`The relay could not start: ${relay.error}`);
+      }
+      setAutoStart(true);
+      saveConfig({
+        ...loadConfig(),
+        relayUrl: `ws://${usePeer ? relayIp : '127.0.0.1'}:${localRelayPort}`,
+        autoStartLocalRelay: !usePeer
+      });
+      return { ok: true, isRelay: !usePeer };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    } finally {
+      networkSetupRunning = false;
+    }
+  });
+
   ipcMain.handle('relay:status', () => ({
     running: Boolean(localRelayInstance),
     port: localRelayPort,

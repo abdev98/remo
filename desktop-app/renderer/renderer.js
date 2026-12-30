@@ -16,6 +16,10 @@ const QUALITY = {
 
 const REQUEST_TIMEOUT_MS = 60000;
 
+// Changing networks breaks connections for a while. Sessions get this long to recover.
+const SESSION_LOST_MS = 90000;
+const RELAY_SILENT_MS = 45000;
+
 const MAX_FILE_BASE64 = 36 * 1024 * 1024; // 25 MB file, base64 encoded
 const FILE_CHUNK_SIZE = 4 * 1024 * 1024; // relay rejects messages above 16 MB
 
@@ -119,6 +123,34 @@ function sendWS(obj) {
   return false;
 }
 
+// After a network change a socket can look open for minutes although nothing arrives.
+// Data still leaving the buffer means a slow upload, not a dead line.
+function checkRelayAlive() {
+  if (state.ws?.readyState !== WebSocket.OPEN) return;
+  const buffered = state.ws.bufferedAmount;
+  if (buffered < state.relayBuffered) state.relayHeardAt = Date.now();
+  state.relayBuffered = buffered;
+  if (Date.now() - state.relayHeardAt > RELAY_SILENT_MS) {
+    connectRelay();
+    return;
+  }
+  sendWS({ type: 'ping', ts: Date.now() });
+}
+
+// The system reported a network change: find out quickly whether the relay is still reachable
+function probeRelay() {
+  const ws = state.ws;
+  if (ws?.readyState !== WebSocket.OPEN) {
+    connectRelay();
+    return;
+  }
+  const askedAt = Date.now();
+  sendWS({ type: 'ping', ts: askedAt });
+  setTimeout(() => {
+    if (state.ws === ws && state.relayHeardAt < askedAt && ws.bufferedAmount === 0) connectRelay();
+  }, 6000);
+}
+
 function connectRelay() {
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
@@ -151,9 +183,15 @@ function connectRelay() {
   }
 
   state.ws = ws;
+  state.wsConnected = false;
+  // Without a limit an attempt made while offline can hang for minutes
+  const openTimer = setTimeout(() => state.ws === ws && connectRelay(), 70000);
 
   ws.onopen = () => {
+    clearTimeout(openTimer);
     state.wsConnected = true;
+    state.relayHeardAt = Date.now();
+    state.relayBuffered = 0;
     sendWS({
       type: 'register',
       deviceId: state.config.deviceId,
@@ -161,12 +199,11 @@ function connectRelay() {
       platform: `${state.diagnostics.platform} (${state.diagnostics.sessionType})`
     });
 
-    state.pingTimer = setInterval(() => {
-      sendWS({ type: 'ping', ts: Date.now() });
-    }, 20000);
+    state.pingTimer = setInterval(checkRelayAlive, 15000);
   };
 
   ws.onmessage = async (event) => {
+    if (state.ws === ws) state.relayHeardAt = Date.now();
     let msg;
     try {
       msg = JSON.parse(event.data);
@@ -177,6 +214,7 @@ function connectRelay() {
   };
 
   ws.onclose = () => {
+    clearTimeout(openTimer);
     state.wsConnected = false;
     if (state.pingTimer) {
       clearInterval(state.pingTimer);
@@ -200,12 +238,12 @@ async function handleRelayMessage(msg) {
     case 'registered':
       setRelayStatus('online', 'Online');
       checkRecentsOnline();
+      if (state.hostSession) restartIce(state.hostSession);
       break;
 
     case 'lookup-result':
       state.online.set(msg.targetId, Boolean(msg.online));
       renderRecents();
-      if (msg.online && state.hostSession?.peerId === msg.targetId) state.hostSession.missedChecks = 0;
       break;
 
     case 'connect-request':
@@ -234,9 +272,8 @@ async function handleRelayMessage(msg) {
       if (state.pendingConnect?.targetId === msg.targetId) {
         finishConnectAttempt('That device is offline or uses a different relay.');
       }
-      if (state.viewerSession && state.viewerSession.peerId === msg.targetId) {
-        closeViewerSession(false);
-      }
+      // It may only be changing networks
+      if (state.viewerSession?.peerId === msg.targetId) expectReturn(state.viewerSession);
       break;
 
     case 'permissions-update':
@@ -248,6 +285,14 @@ async function handleRelayMessage(msg) {
       break;
 
     case 'session-end':
+      // Without a session id it is the relay reporting that a connection dropped. The direct
+      // connection may still work, or the device is about to come back.
+      if (!msg.sessionId) {
+        for (const s of [state.hostSession, state.viewerSession]) {
+          if (s?.peerId === msg.fromId) expectReturn(s);
+        }
+        break;
+      }
       if (state.hostSession && state.hostSession.peerId === msg.fromId) {
         closeHostSession(false);
         toast('The other device disconnected.');
@@ -407,11 +452,11 @@ async function acceptIncomingSession(req, permissions, unattended = false, prefe
     quality: 'balanced',
     incomingFile: null,
     lock: null,
-    missedChecks: 0,
+    heardAt: Date.now(),
     aliveTimer: null
   };
   state.hostSession = session;
-  session.aliveTimer = setInterval(() => checkViewerAlive(session), 10000);
+  session.aliveTimer = setInterval(() => checkHostSession(session), 5000);
 
   sendWS({
     type: 'connect-accept',
@@ -433,20 +478,45 @@ async function acceptIncomingSession(req, permissions, unattended = false, prefe
   }
 }
 
-// A viewer that crashed or lost its network never says goodbye. The session has to end anyway,
-// or a PC that was unlocked for it would stay open.
-function checkViewerAlive(session) {
-  if (session.pc?.connectionState === 'connected') {
-    session.missedChecks = 0;
-    return;
-  }
-  session.missedChecks += 1; // reset when the relay answers that the viewer is online
-  if (session.missedChecks > 3) {
+// Has the other side been heard from recently? A crashed device never says goodbye.
+function isPeerLost(session) {
+  if (session.pc?.connectionState === 'connected') session.heardAt = Date.now();
+  return Date.now() - session.heardAt > (session.lostAfter || SESSION_LOST_MS);
+}
+
+// The other side seems gone: wait less long, until it is heard from again
+function expectReturn(session) {
+  session.lostAfter = 30000;
+}
+
+// The session has to end when the viewer is gone, or a PC that was unlocked for it stays open
+function checkHostSession(session) {
+  if (isPeerLost(session)) {
     closeHostSession(true);
     toast('The other device lost its connection.');
     return;
   }
-  sendWS({ type: 'lookup', targetId: session.peerId });
+  restartIce(session);
+}
+
+// Look for a new network path. The picture and the input channel carry on where they stopped.
+async function restartIce(session) {
+  const pc = session.pc;
+  if (!pc || !session.wasDirect || pc.connectionState === 'connected' || !state.wsConnected) return;
+  if (Date.now() - (session.iceRestartAt || 0) < 9000) return; // give the last attempt time
+  session.iceRestartAt = Date.now();
+  try {
+    if (pc.signalingState === 'have-local-offer') await pc.setLocalDescription({ type: 'rollback' });
+    await pc.setLocalDescription(await pc.createOffer({ iceRestart: true }));
+    sendWS({
+      type: 'signal',
+      targetId: session.peerId,
+      sessionId: session.sessionId,
+      data: { kind: 'offer', sdp: pc.localDescription }
+    });
+  } catch {
+    // the session closed meanwhile, or the next check tries again
+  }
 }
 
 function isScreenHidden(session) {
@@ -683,12 +753,15 @@ async function startHostMediaAndRTC(session, preferredSourceId = null) {
   pc.onconnectionstatechange = () => {
     if (!state.hostSession || state.hostSession.sessionId !== session.sessionId) return;
     if (pc.connectionState === 'connected') {
+      session.wasDirect = true;
       stopHostFallbackStream(session);
       state.el.incomingPeerMode.textContent = 'Direct connection';
       applyQuality(session);
     } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      releaseAllInput(session); // the key release may have been lost
       startHostFallbackStream(session);
       state.el.incomingPeerMode.textContent = 'Connected through the relay';
+      restartIce(session);
     }
   };
 
@@ -764,8 +837,14 @@ function stopHostFallbackStream(session) {
 async function handleHostControlPayload(payload) {
   const session = state.hostSession;
   if (!session || !payload) return;
+  session.heardAt = Date.now();
+  session.lostAfter = 0;
 
   switch (payload.kind) {
+    case 'alive':
+      sendDataToPeer(session, { kind: 'alive' });
+      break;
+
     case 'input':
       if (session.permissions.control) {
         trackPressed(session, payload.event);
@@ -1036,7 +1115,8 @@ async function handleViewerAccepted(msg) {
     dc: null,
     controlEnabled: true,
     fitMode: true,
-    transport: 'Connecting'
+    transport: 'Connecting',
+    heardAt: Date.now()
   };
   state.viewerSession = session;
 
@@ -1060,6 +1140,17 @@ async function handleViewerAccepted(msg) {
   updateViewerPermissionsUI();
   clearInterval(state.statsTimer);
   state.statsTimer = setInterval(updateViewerStats, 1000);
+  clearInterval(state.aliveTimer);
+  state.aliveTimer = setInterval(() => {
+    if (isPeerLost(session)) {
+      closeViewerSession(true);
+      toast('Lost the connection to the remote PC.', 'error');
+      return;
+    }
+    sendDataToPeer(session, { kind: 'alive' });
+    const waiting = session.wasDirect && session.pc.connectionState !== 'connected' && Date.now() - session.heardAt > 8000;
+    if (waiting && !session.remoteLocked) showViewerStatus('Connection lost. Reconnecting…');
+  }, 5000);
 }
 
 function showViewerStatus(text, canUnlock = false) {
@@ -1162,6 +1253,13 @@ async function handleSignalMessage(msg) {
   // Viewer receives WebRTC offer from host
   if (data.kind === 'offer' && isFromPeer(state.viewerSession, msg)) {
     const session = state.viewerSession;
+    if (session.pc) {
+      // The host is looking for a new network path for the same session
+      await session.pc.setRemoteDescription(data.sdp);
+      await session.pc.setLocalDescription(await session.pc.createAnswer());
+      sendWS({ type: 'signal', targetId: fromId, sessionId, data: { kind: 'answer', sdp: session.pc.localDescription } });
+      return;
+    }
     const pc = new RTCPeerConnection({ iceServers: state.config.iceServers });
     session.pc = pc;
 
@@ -1202,6 +1300,7 @@ async function handleSignalMessage(msg) {
       if (!state.viewerSession || state.viewerSession.sessionId !== sessionId) return;
       if (pc.connectionState === 'connected') {
         session.transport = 'Direct';
+        session.wasDirect = true;
         state.el.viewerTransportBadge.textContent = 'Direct';
         // Relay frames may have been showing; go back to the live video
         if (state.el.remoteVideo.srcObject) {
@@ -1230,7 +1329,11 @@ async function handleSignalMessage(msg) {
 
   // Host receives answer from viewer
   if (data.kind === 'answer' && isFromPeer(state.hostSession, msg) && state.hostSession.pc) {
-    await state.hostSession.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+    try {
+      await state.hostSession.pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+    } catch {
+      // an answer to an offer that was replaced meanwhile
+    }
     return;
   }
 
@@ -1267,7 +1370,9 @@ async function handleRelayData(msg) {
 }
 
 async function handleViewerDataPayload(payload) {
-  if (!payload) return;
+  if (!payload || !state.viewerSession) return;
+  state.viewerSession.heardAt = Date.now();
+  state.viewerSession.lostAfter = 0;
   if (payload.kind === 'frame') {
     // A late relay frame must not cover the live video
     if (state.viewerSession?.pc?.connectionState === 'connected' && state.el.remoteVideo.srcObject) return;
@@ -1319,6 +1424,7 @@ function closeViewerSession(notifyPeer = true) {
   if (!s) return;
   state.releaseHeldInput();
   clearInterval(state.statsTimer);
+  clearInterval(state.aliveTimer);
   if (document.fullscreenElement) document.exitFullscreen();
   if (notifyPeer) {
     sendWS({
@@ -1722,10 +1828,13 @@ async function refreshLocalRelayStatus() {
   const status = await window.remoAPI.getLocalRelayStatus();
   if (status.running) {
     state.el.toggleLocalRelayBtn.textContent = 'Stop local relay';
-    const lanList = status.ips && status.ips.length
-      ? status.ips.map((ip) => `ws://${ip}:${status.port}`).join(' or ')
-      : `ws://127.0.0.1:${status.port}`;
-    state.el.localRelayInfo.textContent = `Other PCs can use ${lanList}`;
+    const ips = status.ips || [];
+    // Tailscale addresses (100.64.0.0/10) stay the same on every network
+    const anywhere = ips.find((ip) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip));
+    const lan = ips.filter((ip) => ip !== anywhere).map((ip) => `ws://${ip}:${status.port}`).join(' or ');
+    state.el.localRelayInfo.textContent = anywhere
+      ? `Relay server for your other PC, from any network: ws://${anywhere}:${status.port}`
+      : `Relay server for other PCs on this network: ${lan || 'no network'}. For any network, install Tailscale on both PCs.`;
   } else {
     state.el.toggleLocalRelayBtn.textContent = 'Start local relay';
     state.el.localRelayInfo.textContent = '';
@@ -1774,7 +1883,7 @@ function cacheElements() {
     'passwordStatusText', 'defaultPermsGrid', 'saveDefaultPermsBtn', 'unattendedPermsGrid',
     'saveUnattendedPermsBtn', 'diagnosticsGrid', 'diagnosticsHints', 'refreshDiagBtn',
     'viewerOverlay', 'viewerStage', 'viewerPeerName', 'viewerTransportBadge', 'viewerStats', 'viewerDisplays',
-    'viewerUnlockBtn', 'settingRemoteUnlock', 'remoteUnlockRow',
+    'networkSetupBtn', 'networkSetupStatus', 'viewerUnlockBtn', 'settingRemoteUnlock', 'remoteUnlockRow',
     'viewerMoreDisplaysBtn', 'viewerKeysSelect', 'viewerQualitySelect', 'connectBtn', 'cancelConnectBtn',
     'hostSendFileBtn', 'historyList', 'clearHistoryBtn', 'settingTheme', 'viewerFitBtn', 'viewerControlToggleBtn', 'viewerClipboardSelect', 'viewerSendFileBtn',
     'viewerSystemActionSelect', 'viewerFullscreenBtn', 'viewerDisconnectBtn', 'remoteVideo',
@@ -1996,8 +2105,38 @@ function bindEvents() {
   });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 
-  state.el.useLocalRelayPresetBtn.addEventListener('click', () => {
-    state.el.settingRelayUrl.value = 'ws://127.0.0.1:8080';
+  window.remoAPI.onNetworkStep((text) => { state.el.networkSetupStatus.textContent = text; });
+  state.el.networkSetupBtn.addEventListener('click', async () => {
+    state.el.networkSetupBtn.disabled = true;
+    const res = await window.remoAPI.setUpNetwork();
+    state.el.networkSetupBtn.disabled = false;
+    if (!res.ok) {
+      state.el.networkSetupStatus.textContent = res.error;
+      return;
+    }
+    state.config = await window.remoAPI.getConfig();
+    hydrateUI();
+    await refreshLocalRelayStatus();
+    connectRelay();
+    state.el.networkSetupStatus.textContent = res.isRelay
+      ? 'This PC is ready. Now open Remo on your other PC and click Set up there.'
+      : 'Ready. Found your other PC. Connect with its device ID.';
+  });
+
+  state.el.useLocalRelayPresetBtn.addEventListener('click', async () => {
+    const res = await window.remoAPI.startLocalRelay();
+    if (!res.running) {
+      toast(res.error || 'Could not start local relay.', 'error');
+      return;
+    }
+    state.config = await window.remoAPI.saveConfig({
+      relayUrl: `ws://127.0.0.1:${res.port}`,
+      autoStartLocalRelay: true
+    });
+    hydrateUI();
+    await refreshLocalRelayStatus();
+    connectRelay();
+    toast('This PC is now the relay.');
   });
 
   state.el.toggleLocalRelayBtn.addEventListener('click', async () => {
@@ -2122,6 +2261,17 @@ async function init() {
   await refreshLocalRelayStatus();
   connectRelay();
   setInterval(checkRecentsOnline, 30000);
+  setInterval(() => {
+    // Shows the Tailscale address as soon as it exists
+    if (state.el.toggleLocalRelayBtn.offsetParent) refreshLocalRelayStatus();
+  }, 5000);
+  window.addEventListener('online', probeRelay);
+  navigator.connection?.addEventListener('change', probeRelay);
+  // Quitting should end sessions at once, not after the other side gives up waiting
+  window.addEventListener('beforeunload', () => {
+    closeViewerSession(true);
+    closeHostSession(true);
+  });
 }
 
 window.addEventListener('DOMContentLoaded', init);

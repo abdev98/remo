@@ -162,6 +162,14 @@
             </label>
           </div>
           <div class="group">
+            <h2>Connect your own PCs from any network</h2>
+            <p class="muted setup-text">Remo installs Tailscale (free for personal use), opens its sign-in page, allows it through the firewall and starts with this PC. Do this on both PCs, first on the one that stays on.</p>
+            <div class="row">
+              <button class="btn btn-primary" id="networkSetupBtn">Set up</button>
+              <span class="muted" id="networkSetupStatus" role="status"></span>
+            </div>
+          </div>
+          <div class="group">
             <h2>Network</h2>
             <label class="field">
               <span>Relay server</span>
@@ -172,12 +180,12 @@
               <textarea id="settingIceServers" rows="5" spellcheck="false"></textarea>
             </label>
             <label class="switch-row">
-              <span><strong>Start the local relay with Remo</strong><small>Lets PCs on this network connect without the internet.</small></span>
+              <span><strong>Start the local relay with Remo</strong><small>This PC then passes messages between your devices, so no outside server is needed.</small></span>
               <input type="checkbox" id="settingAutoLocalRelay" />
             </label>
             <div class="row">
+              <button class="btn" id="useLocalRelayPresetBtn">Use this PC as the relay</button>
               <button class="btn" id="toggleLocalRelayBtn">Start local relay</button>
-              <button class="btn" id="useLocalRelayPresetBtn">Use local relay address</button>
               <span class="muted" id="localRelayInfo"></span>
             </div>
           </div>
