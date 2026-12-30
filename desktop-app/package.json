@@ -1,6 +1,6 @@
 {
   "name": "remo-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Remo — Lightweight cross-platform remote desktop (Ubuntu Wayland/X11 & Windows)",
   "main": "main.js",
   "author": "mdabdullah98",
@@ -8,7 +8,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "build:linux": "electron-builder --linux AppImage deb",
+    "build:linux": "electron-builder --linux AppImage deb rpm",
     "build:win": "electron-builder --win nsis portable",
     "build:all": "electron-builder --linux --win",
     "test": "node --test"
@@ -30,6 +30,7 @@
       "main.js",
       "preload.js",
       "input-control.js",
+      "linux-support.js",
       "wayland-portal-helper.py",
       "renderer/**/*",
       "assets/**/*",
@@ -93,6 +94,16 @@
         "gstreamer1.0-pipewire",
         "gstreamer1.0-plugins-base",
         "gstreamer1.0-plugins-good"
+      ]
+    },
+    "rpm": {
+      "fpm": [
+        "--rpm-tag",
+        "Recommends: python3-gobject",
+        "--rpm-tag",
+        "Recommends: gstreamer1-plugins-good",
+        "--rpm-tag",
+        "Recommends: pipewire-gstreamer"
       ]
     }
   }

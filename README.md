@@ -87,21 +87,38 @@ npm run app
 
 Remo automatically checks your display server in **Settings → System Diagnostics**.
 
-- **Ubuntu Wayland (default on modern Ubuntu)**: Remo uses the desktop portal for both screen and input.
-  Installing the `.deb` with `sudo apt install ./Remo-*.deb` adds what it needs. For the AppImage or development:
-  ```bash
-  sudo apt install -y python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good
-  ```
-  Then open **Settings → System Diagnostics → Allow Screen Sharing Once** and turn on "remember" and remote
-  interaction in the system dialog. Later connections reuse that permission without asking.
-- **Ubuntu X11**:
-  ```bash
-  sudo apt update && sudo apt install -y xdotool
-  ```
+- **Wayland on GNOME or KDE**: the desktop portal handles both screen and input. The `.deb` and `.rpm` pull in
+  what they need. For the AppImage or development, open **System** in Remo: it shows the install command for your
+  distribution (apt, dnf, pacman or zypper).
+- **Wayland on Sway, Hyprland and similar**: install the matching portal (`xdg-desktop-portal-wlr` or
+  `xdg-desktop-portal-hyprland`) and `ydotool` 1.0 or newer with its `ydotoold` service running. These desktops have
+  no portal for remote control, so Remo sends input through ydotool. Turn off pointer acceleration for accurate clicks.
+- **X11 on any distribution**: install `xdotool`.
+
+On Wayland, open **System → Choose shared displays** once, select every display, and allow remote interaction.
+Later connections reuse that permission.
+
+### Several displays
+
+The controlling PC switches displays with the buttons in the session toolbar or with `Ctrl+Alt+1` to `Ctrl+Alt+9`.
+On Wayland only displays selected in the system dialog can be shown. If one is missing, **Add display** opens that
+dialog on the remote PC while the current display stays shared.
 
 > **Windows**: No extra tools needed! Remo uses built-in Win32 `user32.dll` input control out of the box.
 
 ---
+
+
+### Locked screen
+Linux desktops on Wayland stop all screen sharing while locked. Remo keeps the session open, tells the viewer that the
+PC is locked, and brings the picture back after the unlock.
+
+To unlock from the other side, turn on **Access → Unlock this PC remotely** on the PC you want to reach. It is off by
+default, because anyone connected with control can then get past the lock screen. The PC locks again when the session
+ends. This works on desktops that follow `loginctl lock-session` and `unlock-session`, such as GNOME and KDE.
+
+It cannot help after a restart, before you sign in for the first time, or while the PC is suspended. Windows has to be
+unlocked at the PC itself.
 
 ## Connect from ANY Network (Internet)
 
@@ -145,7 +162,7 @@ Put a reverse proxy (Caddy / Nginx / Cloudflare Tunnel) in front of port `8080` 
 3. Wait for **Build Remo (Windows & Linux)** to finish.
 4. Download the artifacts:
    - `Remo-Windows`: `Remo-1.0.0-x64-nsis.exe` (Installer) & `Remo-1.0.0-x64-portable.exe` (No install needed!)
-   - `Remo-Linux`: `Remo-1.0.0-x86_64.AppImage` & `Remo-1.0.0-amd64.deb`
+   - `Remo-Linux`: `.AppImage`, `.deb` & `.rpm`
 
 To publish a GitHub Release automatically:
 

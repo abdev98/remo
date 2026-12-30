@@ -4,324 +4,270 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'; connect-src ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:;" />
-  <title>Remo — Remote Desktop</title>
+  <title>Remo</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Header / Navigation -->
-    <header class="topbar">
+    <aside class="sidebar">
       <div class="brand">
-        <img src="../assets/icon.png" alt="Remo" class="brand-icon" />
-        <div class="brand-text">
-          <span class="brand-name">Remo</span>
-          <span class="brand-tag">Remote Desktop</span>
-        </div>
+        <img src="../assets/icon.png" alt="" class="brand-icon" />
+        <span>Remo</span>
       </div>
-
-      <nav class="nav-tabs">
-        <button class="nav-tab active" data-tab="home">Home</button>
+      <nav class="nav-tabs" aria-label="Main">
+        <button class="nav-tab active" data-tab="home">Connect</button>
+        <button class="nav-tab" data-tab="access">Access</button>
         <button class="nav-tab" data-tab="settings">Settings</button>
+        <button class="nav-tab" data-tab="system">System</button>
       </nav>
-
-      <div class="status-pill" id="relayStatusPill" title="Relay Server Status">
-        <span class="status-dot offline" id="relayStatusDot"></span>
-        <span id="relayStatusText">Connecting…</span>
-      </div>
-    </header>
-
-    <!-- Active Incoming Session Banner (when someone is controlling/viewing this PC) -->
-    <div class="incoming-banner hidden" id="incomingSessionBanner">
-      <div class="banner-left">
-        <span class="pulse-dot"></span>
-        <div>
-          <strong id="incomingPeerLabel">Remote device connected</strong>
-          <span class="banner-sub" id="incomingPeerMode">Active session</span>
+      <div class="relay-status">
+        <div class="relay-line">
+          <span class="status-dot offline" id="relayStatusDot"></span>
+          <span id="relayStatusText">Connecting…</span>
         </div>
+        <span class="relay-url" id="homeRelayLabel"></span>
+        <button class="btn btn-sm" id="reconnectRelayBtn">Reconnect</button>
       </div>
-      <div class="banner-perms" id="livePermToggles">
-        <label class="chip-toggle"><input type="checkbox" data-live-perm="view" /><span>View</span></label>
-        <label class="chip-toggle"><input type="checkbox" data-live-perm="control" /><span>Control</span></label>
-        <label class="chip-toggle"><input type="checkbox" data-live-perm="clipboard" /><span>Clipboard</span></label>
-        <label class="chip-toggle"><input type="checkbox" data-live-perm="fileTransfer" /><span>Files</span></label>
-        <label class="chip-toggle"><input type="checkbox" data-live-perm="audio" /><span>Audio</span></label>
-        <label class="chip-toggle"><input type="checkbox" data-live-perm="system" /><span>System</span></label>
-      </div>
-      <select id="hostScreenSelect" class="toolbar-select" title="Switch Shared Screen">
-        <option value="">Screen 1</option>
-      </select>
-      <button class="btn btn-danger btn-sm" id="endIncomingBtn">Disconnect</button>
-    </div>
+    </aside>
 
-    <!-- Main Content -->
-    <main class="main-area">
-      <!-- HOME TAB -->
-      <section class="tab-view active" id="tab-home">
-        <div class="home-grid">
-          <!-- This Desk Card -->
-          <div class="card desk-card">
-            <div class="card-header">
-              <span class="eyebrow">THIS DESK</span>
-              <span class="badge" id="unattendedBadge">Manual Approval</span>
-            </div>
-            <div class="desk-id-row">
+    <div class="content">
+      <!-- Shown while someone is connected to this PC -->
+      <section class="session-bar hidden" id="incomingSessionBanner" aria-label="Active session">
+        <div class="session-who">
+          <strong id="incomingPeerLabel"></strong>
+          <span class="muted" id="incomingPeerMode"></span>
+        </div>
+        <div class="session-actions">
+          <select id="hostScreenSelect" title="Display being shared"></select>
+          <button class="btn btn-sm" id="hostSendFileBtn">Send file</button>
+          <button class="btn btn-danger btn-sm" id="endIncomingBtn">End session</button>
+        </div>
+        <div class="session-perms" id="livePermToggles">
+          <label><input type="checkbox" data-live-perm="view" />View</label>
+          <label><input type="checkbox" data-live-perm="control" />Control</label>
+          <label><input type="checkbox" data-live-perm="clipboard" />Clipboard</label>
+          <label><input type="checkbox" data-live-perm="fileTransfer" />Files</label>
+          <label><input type="checkbox" data-live-perm="audio" />Audio</label>
+          <label><input type="checkbox" data-live-perm="system" />Power</label>
+        </div>
+      </section>
+
+      <main class="main-area">
+        <section class="tab-view active" id="tab-home">
+          <div class="connect-grid">
+            <div class="panel">
+              <h2>This PC</h2>
               <div class="desk-id" id="myDeviceId">--- --- ---</div>
-              <button class="btn btn-ghost btn-icon" id="copyIdBtn" title="Copy ID">Copy</button>
-            </div>
-            <div class="desk-meta">
-              <span id="myDeviceName">Loading…</span>
-              <span class="sep">•</span>
-              <span id="myPlatformTag">OS</span>
-            </div>
-
-            <div class="quick-status-grid">
-              <div class="mini-stat">
-                <span class="mini-label">Relay Server</span>
-                <span class="mini-value mono" id="homeRelayLabel">wss://remo.amiab.tech</span>
-              </div>
-              <div class="mini-stat">
-                <span class="mini-label">Auto-Run on Boot</span>
-                <span class="mini-value" id="homeAutostartLabel">Off</span>
+              <p class="muted"><span id="myDeviceName"></span>, <span id="myPlatformTag"></span></p>
+              <dl class="facts">
+                <div><dt>Password access</dt><dd id="unattendedBadge">Off</dd></div>
+                <div><dt>Start with PC</dt><dd id="homeAutostartLabel">Off</dd></div>
+              </dl>
+              <div class="row">
+                <button class="btn" id="copyIdBtn">Copy ID</button>
+                <button class="btn" id="goSettingsBtn">Manage access</button>
               </div>
             </div>
 
-            <div class="card-actions-row">
-              <button class="btn btn-secondary btn-sm" id="reconnectRelayBtn">Reconnect Relay</button>
-              <button class="btn btn-ghost btn-sm" id="goSettingsBtn">Configure Access</button>
-            </div>
-          </div>
-
-          <!-- Connect to Remote Desk Card -->
-          <div class="card connect-card">
-            <div class="card-header">
-              <span class="eyebrow">REMOTE DESK</span>
-              <span class="badge badge-info">P2P + Relay Fallback</span>
-            </div>
-            <form id="connectForm" class="connect-form">
+            <form class="panel" id="connectForm">
+              <h2>Connect to another PC</h2>
               <label class="field">
-                <span>Remote Device ID</span>
-                <input
-                  type="text"
-                  id="remoteIdInput"
-                  placeholder="Enter 9-digit Remo ID (e.g. 482 193 604)"
-                  autocomplete="off"
-                  required
-                />
+                <span>Device ID</span>
+                <input type="text" id="remoteIdInput" class="id-input" placeholder="000 000 000" inputmode="numeric" autocomplete="off" required />
               </label>
-
               <label class="field">
-                <span>Password <small class="muted">(optional — skips approval if set on host)</small></span>
-                <input
-                  type="password"
-                  id="remotePasswordInput"
-                  placeholder="Leave blank to request approval"
-                  autocomplete="off"
-                />
+                <span>Password</span>
+                <input type="password" id="remotePasswordInput" placeholder="Leave empty to ask for approval" autocomplete="off" />
               </label>
-
-              <div class="connect-actions">
-                <button type="submit" class="btn btn-primary btn-lg" id="connectBtn">Connect</button>
+              <div class="row">
+                <button type="submit" class="btn btn-primary" id="connectBtn">Connect</button>
+                <button type="button" class="btn hidden" id="cancelConnectBtn">Cancel</button>
               </div>
-              <div class="form-feedback" id="connectFeedback"></div>
+              <p class="form-feedback" id="connectFeedback" role="status"></p>
             </form>
           </div>
-        </div>
 
-        <!-- Recent Devices -->
-        <div class="card recents-card">
-          <div class="card-header">
-            <span class="eyebrow">RECENT DESKS</span>
-            <button class="btn btn-ghost btn-xs" id="clearRecentsBtn">Clear</button>
+          <div class="section-head">
+            <h2>Recent devices</h2>
+            <button class="btn btn-sm" id="clearRecentsBtn">Clear all</button>
           </div>
-          <div class="recents-list" id="recentsList">
-            <div class="empty-state">No recent connections yet. Enter a Remo ID above to connect.</div>
-          </div>
-        </div>
-      </section>
+          <div class="list" id="recentsList"></div>
+        </section>
 
-      <!-- SETTINGS TAB -->
-      <section class="tab-view" id="tab-settings">
-        <div class="settings-grid">
-          <!-- Identity & Network -->
-          <div class="card">
-            <div class="card-header">
-              <span class="eyebrow">IDENTITY &amp; NETWORK</span>
-            </div>
-            <label class="field">
-              <span>Device Name</span>
-              <input type="text" id="settingDeviceName" placeholder="My Ubuntu PC" />
-            </label>
-            <label class="field">
-              <span>Relay Server URL <small class="muted">(for access from any network)</small></span>
-              <input type="text" id="settingRelayUrl" placeholder="wss://remo.amiab.tech" />
-            </label>
-            <div class="preset-row">
-              <button class="btn btn-ghost btn-xs" id="useLocalRelayPresetBtn">Use Local (127.0.0.1:8080)</button>
-              <button class="btn btn-secondary btn-xs" id="toggleLocalRelayBtn">Start Built-in LAN Relay</button>
-            </div>
-            <div class="helper-note" id="localRelayInfo">Built-in LAN relay is stopped.</div>
-
-            <label class="field" style="margin-top:12px;">
-              <span>STUN / TURN Servers (JSON array)</span>
-              <textarea id="settingIceServers" rows="3" spellcheck="false"></textarea>
-            </label>
-
+        <section class="tab-view" id="tab-access">
+          <h1>Access</h1>
+          <div class="group">
+            <h2>Password access</h2>
             <label class="switch-row">
-              <div>
-                <strong>Auto-start built-in LAN relay</strong>
-                <div class="muted">Useful if this PC acts as your home/office hub.</div>
-              </div>
-              <input type="checkbox" id="settingAutoLocalRelay" />
-            </label>
-
-            <button class="btn btn-primary btn-sm" id="saveNetworkBtn">Save Network Settings</button>
-          </div>
-
-          <!-- Unattended Access & Startup -->
-          <div class="card">
-            <div class="card-header">
-              <span class="eyebrow">UNATTENDED ACCESS &amp; STARTUP</span>
-            </div>
-
-            <label class="switch-row">
-              <div>
-                <strong>Auto-run when PC turns on</strong>
-                <div class="muted">Starts Remo automatically in background on Ubuntu &amp; Windows.</div>
-              </div>
-              <input type="checkbox" id="settingAutoStart" />
-            </label>
-
-            <label class="switch-row">
-              <div>
-                <strong>Minimize to tray on close</strong>
-                <div class="muted">Keeps Remo reachable anytime without closing the app.</div>
-              </div>
-              <input type="checkbox" id="settingMinimizeToTray" />
-            </label>
-
-            <div class="divider"></div>
-
-            <label class="switch-row">
-              <div>
-                <strong>Enable Password Access (No Approval Needed)</strong>
-                <div class="muted">When a remote device sends the correct password, connect automatically.</div>
-              </div>
+              <span><strong>Connect with a password</strong><small>Anyone with this password can connect without your approval.</small></span>
               <input type="checkbox" id="settingUnattendedEnabled" />
             </label>
-
-            <div class="password-box">
-              <label class="field">
-                <span>Set / Change Unattended Password</span>
-                <input type="password" id="settingNewPassword" placeholder="Minimum 8 characters" />
-              </label>
-              <div class="preset-row">
-                <button class="btn btn-primary btn-sm" id="savePasswordBtn">Set Password</button>
-                <button class="btn btn-danger btn-sm" id="clearPasswordBtn">Remove Password</button>
-              </div>
-              <div class="helper-note" id="passwordStatusText">No password configured.</div>
+            <label class="field">
+              <span>New password</span>
+              <input type="password" id="settingNewPassword" placeholder="At least 8 characters" autocomplete="new-password" />
+            </label>
+            <div class="row">
+              <button class="btn btn-primary" id="savePasswordBtn">Save password</button>
+              <button class="btn" id="clearPasswordBtn">Remove password</button>
+              <span class="muted" id="passwordStatusText"></span>
             </div>
           </div>
-
-          <!-- Default Permissions -->
-          <div class="card">
-            <div class="card-header">
-              <span class="eyebrow">DEFAULT PERMISSIONS (MANUAL APPROVAL)</span>
-            </div>
-            <p class="muted small-p">Pre-checked permissions shown when someone requests access.</p>
-            <div class="perm-grid" id="defaultPermsGrid"></div>
-            <button class="btn btn-secondary btn-sm" id="saveDefaultPermsBtn">Save Default Permissions</button>
+          <div class="group" id="remoteUnlockRow">
+            <h2>Locked screen</h2>
+            <label class="switch-row">
+              <span><strong>Unlock this PC remotely</strong><small>Anyone connected with mouse and keyboard control can unlock it without your login password. It locks again when they disconnect.</small></span>
+              <input type="checkbox" id="settingRemoteUnlock" />
+            </label>
           </div>
-
-          <!-- Unattended Permissions -->
-          <div class="card">
-            <div class="card-header">
-              <span class="eyebrow">UNATTENDED PERMISSIONS (PASSWORD LOGIN)</span>
-            </div>
-            <p class="muted small-p">Exact permissions automatically granted when someone logs in with your password.</p>
+          <div class="group">
+            <h2>Allowed with a password</h2>
             <div class="perm-grid" id="unattendedPermsGrid"></div>
-            <button class="btn btn-secondary btn-sm" id="saveUnattendedPermsBtn">Save Unattended Permissions</button>
+            <button class="btn" id="saveUnattendedPermsBtn">Save</button>
           </div>
+          <div class="group">
+            <h2>Selected by default when you approve a request</h2>
+            <div class="perm-grid" id="defaultPermsGrid"></div>
+            <button class="btn" id="saveDefaultPermsBtn">Save</button>
+          </div>
+          <div class="section-head">
+            <h2>Connections to this PC</h2>
+            <button class="btn btn-sm" id="clearHistoryBtn">Clear</button>
+          </div>
+          <div class="list" id="historyList"></div>
+        </section>
 
-          <!-- Diagnostics -->
-          <div class="card card-full">
-            <div class="card-header">
-              <span class="eyebrow">SYSTEM DIAGNOSTICS</span>
-              <button class="btn btn-ghost btn-xs" id="refreshDiagBtn">Refresh</button>
+        <section class="tab-view" id="tab-settings">
+          <h1>Settings</h1>
+          <div class="group">
+            <h2>General</h2>
+            <label class="field">
+              <span>Device name</span>
+              <input type="text" id="settingDeviceName" maxlength="64" />
+            </label>
+            <label class="field">
+              <span>Theme</span>
+              <select id="settingTheme">
+                <option value="system">Same as system</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </label>
+            <label class="switch-row">
+              <span><strong>Start with PC</strong><small>Opens in the tray after you sign in.</small></span>
+              <input type="checkbox" id="settingAutoStart" />
+            </label>
+            <label class="switch-row">
+              <span><strong>Keep running when closed</strong><small>Closing the window moves Remo to the tray.</small></span>
+              <input type="checkbox" id="settingMinimizeToTray" />
+            </label>
+          </div>
+          <div class="group">
+            <h2>Network</h2>
+            <label class="field">
+              <span>Relay server</span>
+              <input type="text" id="settingRelayUrl" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>STUN and TURN servers (JSON)</span>
+              <textarea id="settingIceServers" rows="5" spellcheck="false"></textarea>
+            </label>
+            <label class="switch-row">
+              <span><strong>Start the local relay with Remo</strong><small>Lets PCs on this network connect without the internet.</small></span>
+              <input type="checkbox" id="settingAutoLocalRelay" />
+            </label>
+            <div class="row">
+              <button class="btn" id="toggleLocalRelayBtn">Start local relay</button>
+              <button class="btn" id="useLocalRelayPresetBtn">Use local relay address</button>
+              <span class="muted" id="localRelayInfo"></span>
             </div>
-            <div class="diag-grid" id="diagnosticsGrid"></div>
-            <div class="diag-hints" id="diagnosticsHints"></div>
-            <button class="btn btn-secondary btn-sm hidden" id="waylandSetupBtn">Allow Screen Sharing Once (Wayland)</button>
           </div>
-        </div>
-      </section>
-    </main>
+          <button class="btn btn-primary" id="saveNetworkBtn">Save name and network</button>
+        </section>
 
-    <!-- FULLSCREEN REMOTE VIEWER OVERLAY -->
+        <section class="tab-view" id="tab-system">
+          <h1>System</h1>
+          <div class="group">
+            <dl class="facts" id="diagnosticsGrid"></dl>
+            <div id="diagnosticsHints"></div>
+            <div class="row">
+              <button class="btn hidden" id="waylandSetupBtn">Choose shared displays</button>
+              <button class="btn" id="refreshDiagBtn">Refresh</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Remote session -->
     <div class="viewer-overlay hidden" id="viewerOverlay">
       <div class="viewer-toolbar">
         <div class="viewer-info">
-          <span class="pulse-dot"></span>
-          <strong id="viewerPeerName">Remote PC</strong>
-          <span class="badge badge-info" id="viewerTransportBadge">Connecting…</span>
-          <span class="viewer-perms-summary" id="viewerPermsSummary"></span>
+          <strong id="viewerPeerName"></strong>
+          <span class="muted"><span id="viewerTransportBadge"></span><span id="viewerStats"></span></span>
         </div>
-
         <div class="viewer-controls">
-          <select id="viewerScreenSelect" class="toolbar-select" title="Switch Remote Screen">
-            <option value="">Screen 1</option>
+          <div class="segmented" id="viewerDisplays" role="group" aria-label="Remote display"></div>
+          <button class="btn btn-sm hidden" id="viewerMoreDisplaysBtn" title="Open the display dialog on the remote PC">Add display</button>
+          <button class="btn btn-sm" id="viewerControlToggleBtn" title="Turn mouse and keyboard control on or off"></button>
+          <select id="viewerKeysSelect" title="Send keys your own system would catch">
+            <option value="">Keys</option>
+            <option value="Alt+Tab">Alt+Tab</option>
+            <option value="Meta">Super / Windows</option>
+            <option value="Alt+F4">Alt+F4</option>
+            <option value="Control+Shift+Escape">Ctrl+Shift+Esc</option>
+            <option value="PrintScreen">Print Screen</option>
           </select>
-          <button class="btn btn-ghost btn-xs" id="viewerFitBtn" title="Toggle Fit/Original">Fit</button>
-          <button class="btn btn-ghost btn-xs" id="viewerControlToggleBtn" title="Toggle Mouse/Keyboard">Control: ON</button>
-          <button class="btn btn-ghost btn-xs" id="viewerClipboardBtn" title="Sync Clipboard">Clipboard</button>
-          <button class="btn btn-ghost btn-xs" id="viewerSendFileBtn" title="Send File">Send File</button>
-          <select id="viewerSystemActionSelect" class="toolbar-select" title="System Actions">
-            <option value="">System…</option>
-            <option value="lock">Lock Screen</option>
-            <option value="restart">Restart PC</option>
-            <option value="shutdown">Shut Down</option>
+          <select id="viewerClipboardSelect" title="Copy text between PCs">
+            <option value="">Clipboard</option>
+            <option value="send">Send my clipboard</option>
+            <option value="get">Get remote clipboard</option>
           </select>
-          <button class="btn btn-ghost btn-xs" id="viewerFullscreenBtn" title="Toggle Fullscreen">Fullscreen</button>
-          <button class="btn btn-danger btn-xs" id="viewerDisconnectBtn">Disconnect</button>
+          <button class="btn btn-sm" id="viewerSendFileBtn" title="You can also drop files on the picture">Send file</button>
+          <select id="viewerQualitySelect" title="Picture quality">
+            <option value="sharp">Sharp</option>
+            <option value="balanced" selected>Balanced</option>
+            <option value="smooth">Smooth</option>
+          </select>
+          <select id="viewerSystemActionSelect" title="Power actions">
+            <option value="">Power</option>
+            <option value="lock">Lock</option>
+            <option value="restart">Restart</option>
+            <option value="shutdown">Shut down</option>
+          </select>
+          <button class="btn btn-sm" id="viewerFitBtn" title="Fit to window or show at full size">Fit</button>
+          <button class="btn btn-sm" id="viewerFullscreenBtn">Full screen</button>
+          <button class="btn btn-danger btn-sm" id="viewerDisconnectBtn">Disconnect</button>
         </div>
       </div>
-
       <div class="viewer-stage" id="viewerStage">
         <video id="remoteVideo" autoplay playsinline></video>
-        <img id="remoteFallbackImg" class="hidden" alt="Remote Screen" />
+        <img id="remoteFallbackImg" class="hidden" alt="Remote screen" />
         <div class="viewer-status-overlay hidden" id="viewerStatusOverlay">
-          <span id="viewerStatusOverlayText">Waiting for remote screen…</span>
+          <span id="viewerStatusOverlayText"></span>
+          <button class="btn btn-primary hidden" id="viewerUnlockBtn">Unlock</button>
         </div>
       </div>
     </div>
 
-    <!-- INCOMING CONNECTION REQUEST MODAL -->
+    <!-- Incoming request -->
     <div class="modal-backdrop hidden" id="requestModal">
-      <div class="modal-card">
-        <div class="modal-header">
-          <span class="eyebrow">INCOMING CONNECTION REQUEST</span>
-        </div>
-        <h2 id="reqPeerTitle">Someone wants to connect</h2>
-        <p class="muted" id="reqPeerMeta">ID: --- --- ---</p>
-
-        <div class="divider"></div>
-        <label class="field" id="reqScreenField" style="margin-bottom:12px;">
-          <span class="eyebrow" style="margin-bottom:4px;">SCREEN TO SHARE</span>
-          <select id="reqScreenSelect" class="toolbar-select" style="width:100%; padding:8px 10px;">
-            <option value="">Screen 1 (Default)</option>
-          </select>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="reqPeerTitle">
+        <h2 id="reqPeerTitle"></h2>
+        <p class="muted" id="reqPeerMeta"></p>
+        <label class="field" id="reqScreenField">
+          <span>Display to share</span>
+          <select id="reqScreenSelect"></select>
         </label>
-        <div class="eyebrow" style="margin-bottom:8px;">CHOOSE PERMISSIONS TO GRANT</div>
+        <h3>Allow this device to</h3>
         <div class="perm-grid" id="modalPermsGrid"></div>
-
-        <div class="modal-actions">
-          <button class="btn btn-danger" id="rejectRequestBtn">Reject</button>
-          <button class="btn btn-primary" id="acceptRequestBtn">Accept Connection</button>
+        <div class="row row-end">
+          <button class="btn" id="rejectRequestBtn">Decline</button>
+          <button class="btn btn-primary" id="acceptRequestBtn">Accept</button>
         </div>
       </div>
     </div>
 
-    <!-- Toast notifications -->
-    <div class="toast-container" id="toastContainer"></div>
+    <div class="toast-container" id="toastContainer" role="status"></div>
   </div>
 
   <script src="renderer.js"></script>

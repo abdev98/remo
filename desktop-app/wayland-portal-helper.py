@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-Remo GNOME Wayland Portal Helper
-Uses org.freedesktop.portal.RemoteDesktop + org.freedesktop.portal.ScreenCast
+Remo Wayland Portal Helper
+Uses org.freedesktop.portal.RemoteDesktop + org.freedesktop.portal.ScreenCast (GNOME, KDE).
+Desktops without a RemoteDesktop portal (Sway, Hyprland and other wlroots compositors) get
+a ScreenCast-only session; Remo then sends input through ydotool.
 with persist_mode=2 (restore_token) so the user only approves screen sharing once.
 Frames are captured via PipeWire + GStreamer (JPEG) and streamed as JSON lines on stdout.
 Control commands (mouse, keyboard, switch_stream, stop) are read as JSON lines on stdin.
@@ -128,6 +130,8 @@ class WaylandPortalHelper:
         self._register_app_id()  # must be the first portal call on this connection
         self.rd_version = self._get_iface_version(REMOTE_DESKTOP_IFACE)
         self.sc_version = self._get_iface_version(SCREEN_CAST_IFACE)
+        self.has_remote_desktop = self.rd_version > 0
+        self.devices = 0  # granted input devices: 1 = keyboard, 2 = pointer
 
         self.session_handle = None
         self.pipewire_fd = None
@@ -170,7 +174,24 @@ class WaylandPortalHelper:
             )
             return int(res.unpack()[0])
         except Exception:
-            return 1
+            return 0  # this desktop does not offer the interface
+
+    def _embedded_cursor_available(self):
+        try:
+            res = self.bus.call_sync(
+                PORTAL_BUS_NAME,
+                PORTAL_OBJ_PATH,
+                PROPS_IFACE,
+                "Get",
+                GLib.Variant("(ss)", (SCREEN_CAST_IFACE, "AvailableCursorModes")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            )
+            return bool(res.unpack()[0] & 2)
+        except Exception:
+            return False
 
     def _request_path(self, token):
         return f"/org/freedesktop/portal/desktop/request/{self.sender_name}/{token}"
@@ -216,6 +237,16 @@ class WaylandPortalHelper:
 
     def start(self):
         emit({"type": "status", "status": "creating-session", "rdVersion": self.rd_version, "scVersion": self.sc_version})
+        if self.sc_version == 0:
+            emit(
+                {
+                    "type": "error",
+                    "message": "This desktop has no screen sharing portal. Install the xdg-desktop-portal "
+                    "package for it (for example -gnome, -kde, -wlr or -hyprland) and sign in again.",
+                }
+            )
+            self.shutdown()
+            return
         token = make_token("req")
         sess_token = make_token("sess")
         options = {
@@ -223,7 +254,7 @@ class WaylandPortalHelper:
             "session_handle_token": GLib.Variant("s", sess_token),
         }
         self._call_portal_request(
-            REMOTE_DESKTOP_IFACE,
+            REMOTE_DESKTOP_IFACE if self.has_remote_desktop else SCREEN_CAST_IFACE,
             "CreateSession",
             GLib.Variant("(a{sv})", (options,)),
             token,
@@ -242,7 +273,26 @@ class WaylandPortalHelper:
             self.shutdown()
             return
 
-        self._select_devices()
+        # Locking the screen ends every share. Without this the helper kept the dead session
+        # and the next connection got no picture.
+        self.bus.signal_subscribe(
+            PORTAL_BUS_NAME,
+            "org.freedesktop.portal.Session",
+            "Closed",
+            self.session_handle,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_session_closed,
+        )
+
+        if self.has_remote_desktop:
+            self._select_devices()
+        else:
+            self._select_sources()
+
+    def _on_session_closed(self, *_args):
+        self.session_handle = None
+        self.shutdown()
 
     def _select_devices(self):
         token = make_token("dev")
@@ -282,8 +332,12 @@ class WaylandPortalHelper:
             # allow selecting multiple monitors so remote switching works without re-prompting
             "multiple": GLib.Variant("b", True),
         }
-        if self.sc_version >= 2:
-            options["cursor_mode"] = GLib.Variant("u", 2)  # embedded cursor
+        if self._embedded_cursor_available():
+            options["cursor_mode"] = GLib.Variant("u", 2)
+        if not self.has_remote_desktop and self.sc_version >= 4:
+            options["persist_mode"] = GLib.Variant("u", 2)
+            if self.restore_token:
+                options["restore_token"] = GLib.Variant("s", self.restore_token)
         # Note: Do NOT pass persist_mode/restore_token to ScreenCast.SelectSources
         # on a RemoteDesktop session — xdg-desktop-portal rejects it with
         # "Remote desktop sessions cannot persist". Persistence is set in
@@ -311,7 +365,7 @@ class WaylandPortalHelper:
             "handle_token": GLib.Variant("s", token),
         }
         self._call_portal_request(
-            REMOTE_DESKTOP_IFACE,
+            REMOTE_DESKTOP_IFACE if self.has_remote_desktop else SCREEN_CAST_IFACE,
             "Start",
             GLib.Variant("(osa{sv})", (self.session_handle, "", options)),
             token,
@@ -330,9 +384,11 @@ class WaylandPortalHelper:
 
         raw_streams = results.get("streams") or []
         self.streams = []
-        for idx, item in enumerate(raw_streams):
-            node_id, props = item
-            size = props.get("size") or (1920, 1080)
+        # Number displays left to right, the way they stand on the desk
+        raw_streams = sorted(raw_streams, key=lambda item: tuple(item[1].get("position") or (0, 0)))
+        for idx, (node_id, props) in enumerate(raw_streams):
+            size = props.get("size") or (1920, 1080)  # wlroots may leave this out
+            position = props.get("position")
             w, h = int(size[0]), int(size[1])
             self.streams.append(
                 {
@@ -340,9 +396,10 @@ class WaylandPortalHelper:
                     "node_id": int(node_id),
                     "width": w,
                     "height": h,
+                    "position": list(position) if position else None,
                     "index": idx + 1,
-                    "isPrimary": idx == 0,
-                    "label": f"Screen {idx + 1} (Primary)" if idx == 0 else f"Screen {idx + 1}",
+                    "isPrimary": False,  # the portal does not say which display is primary
+                    "label": f"Display {idx + 1}",
                 }
             )
 
@@ -355,12 +412,12 @@ class WaylandPortalHelper:
             self.shutdown()
             return
 
-        devices = int(results.get("devices") or 0)
+        self.devices = int(results.get("devices") or 0)
         emit(
             {
                 "type": "ready",
                 "restoreToken": self.restore_token,
-                "devices": devices,
+                "devices": self.devices,
                 "streams": self.streams,
                 "activeStreamIndex": self.active_stream_idx,
             }
@@ -421,26 +478,23 @@ class WaylandPortalHelper:
         self.active_stream_idx = stream_idx
         stream = self.streams[stream_idx]
         node_id = stream["node_id"]
-        src_w = max(1, stream["width"])
-        src_h = max(1, stream["height"])
-
-        scale = min(1.0, float(self.max_width) / float(src_w))
-        out_w = max(2, int(round(src_w * scale / 2.0) * 2))
-        out_h = max(2, int(round(src_h * scale / 2.0) * 2))
+        # A range lets GStreamer shrink large screens and keep their real shape, also when
+        # the portal did not report a size
+        limit = f"(int)[2,{self.max_width}]"
 
         pipe_str = (
             f"pipewiresrc fd={self.pipewire_fd} path={node_id} do-timestamp=true keepalive-time=1000 "
             f"! videorate drop-only=true max-rate={self.fps} "
             f"! videoconvert "
             f"! videoscale "
-            f"! video/x-raw,width={out_w},height={out_h} "
+            f"! video/x-raw,width={limit},height={limit},pixel-aspect-ratio=1/1 "
             f"! jpegenc quality={self.quality} "
             f"! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
         )
         try:
             self.pipeline = Gst.parse_launch(pipe_str)
             sink = self.pipeline.get_by_name("sink")
-            sink.connect("new-sample", self._on_new_sample, stream_idx, out_w, out_h)
+            sink.connect("new-sample", self._on_new_sample, stream_idx)
             bus = self.pipeline.get_bus()
             bus.add_signal_watch()
             bus.connect("message::error", self._on_pipeline_error)
@@ -448,7 +502,7 @@ class WaylandPortalHelper:
         except Exception as exc:
             emit({"type": "error", "message": f"GStreamer pipeline error: {exc}"})
 
-    def _on_new_sample(self, sink, stream_idx, out_w, out_h):
+    def _on_new_sample(self, sink, stream_idx):
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
@@ -464,8 +518,6 @@ class WaylandPortalHelper:
                     "type": "frame",
                     "dataUrl": f"data:image/jpeg;base64,{b64}",
                     "streamIndex": stream_idx,
-                    "width": out_w,
-                    "height": out_h,
                 }
             )
         finally:
@@ -507,7 +559,7 @@ class WaylandPortalHelper:
         self._notify("NotifyPointerMotionAbsolute", "(oa{sv}udd)", stream["node_id"], x, y)
 
     def _handle_input(self, ev):
-        if not self.session_handle or not self.streams or not isinstance(ev, dict):
+        if not self.has_remote_desktop or not self.session_handle or not self.streams or not isinstance(ev, dict):
             return
         kind = ev.get("kind")
         try:
@@ -579,6 +631,7 @@ class WaylandPortalHelper:
                         {
                             "type": "ready",
                             "restoreToken": self.restore_token,
+                            "devices": self.devices,
                             "streams": self.streams,
                             "activeStreamIndex": self.active_stream_idx,
                             "resumed": True,

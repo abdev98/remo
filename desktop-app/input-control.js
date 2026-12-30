@@ -1,5 +1,6 @@
 const { spawn, execFileSync } = require('child_process');
 const os = require('os');
+const { installHint, sessionType, systemEnv, ydotoolDaemonRunning } = require('./linux-support');
 
 function hasCommand(cmd) {
   try {
@@ -112,7 +113,7 @@ function wheelSteps(delta) {
 class InputController {
   constructor() {
     this.platform = process.platform;
-    this.sessionType = process.env.XDG_SESSION_TYPE || (this.platform === 'win32' ? 'windows' : 'unknown');
+    this.sessionType = this.platform === 'linux' ? sessionType() : this.platform === 'win32' ? 'windows' : 'unknown';
     this.backend = this.detectBackend();
     this.psProc = null;
     this.queue = [];
@@ -139,7 +140,7 @@ class InputController {
       this.toolRunning = false;
       this.drainToolQueue();
     };
-    const child = spawn(tool, args, { stdio: 'ignore', timeout: 2000 });
+    const child = spawn(tool, args, { stdio: 'ignore', timeout: 2000, env: systemEnv() });
     child.on('error', done);
     child.on('exit', done);
   }
@@ -164,11 +165,14 @@ class InputController {
   getDiagnostics() {
     const hints = [];
     if (this.platform === 'linux') {
-      if (this.sessionType === 'wayland' && this.backend !== 'ydotool') {
-        hints.push('Wayland detected. For full remote mouse/keyboard control install ydotool: sudo apt install ydotool && sudo systemctl enable --now ydotool');
-      }
-      if (this.backend === 'none') {
-        hints.push('No Linux input tool found. Install xdotool (X11) or ydotool (Wayland).');
+      if (this.sessionType === 'wayland') {
+        if (this.backend !== 'ydotool') {
+          hints.push(`Mouse and keyboard control needs ydotool 1.0 or newer on this desktop: ${installHint('ydotool')}`);
+        } else if (!ydotoolDaemonRunning()) {
+          hints.push('ydotool is installed but its background service, ydotoold, is not running. Start it to allow mouse and keyboard control.');
+        }
+      } else if (this.backend === 'none') {
+        hints.push(`Mouse and keyboard control needs xdotool: ${installHint('xdotool')}`);
       }
     }
     return {
@@ -178,7 +182,7 @@ class InputController {
       hostname: os.hostname(),
       sessionType: this.sessionType,
       inputBackend: this.backend,
-      inputReady: this.backend !== 'none',
+      inputReady: this.backend === 'ydotool' ? ydotoolDaemonRunning() : this.backend !== 'none',
       hints
     };
   }

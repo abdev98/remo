@@ -13,6 +13,9 @@ contextBridge.exposeInMainWorld('remoAPI', {
   sendInputEvent: (event) => ipcRenderer.send('input:event', event),
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   writeClipboard: (text) => ipcRenderer.invoke('clipboard:write', text),
+  watchLock: (enabled) => ipcRenderer.invoke('lock:watch', enabled),
+  unlockDesktop: () => ipcRenderer.invoke('lock:unlock'),
+  onLockChanged: (callback) => ipcRenderer.on('lock:changed', (_e, lock) => callback(lock)),
   performSystemAction: (action) => ipcRenderer.invoke('system:action', action),
   chooseAndReadFile: () => ipcRenderer.invoke('file:choose-read'),
   saveReceivedFile: (name, base64Data) => ipcRenderer.invoke('file:save', { name, base64Data }),
@@ -27,5 +30,6 @@ contextBridge.exposeInMainWorld('remoAPI', {
   stopWaylandPortal: () => ipcRenderer.invoke('wayland-portal:stop'),
   switchWaylandStream: (streamIndex) => ipcRenderer.invoke('wayland-portal:switch-stream', streamIndex),
   onWaylandPortalEvent: (cb) => ipcRenderer.on('wayland-portal:event', (_e, msg) => cb(msg)),
+  requestAttention: (title, body) => ipcRenderer.invoke('window:request-attention', title, body),
   onWindowShowTab: (cb) => ipcRenderer.on('ui:show-tab', (_e, tab) => cb(tab))
 });

@@ -9,6 +9,9 @@ const {
   Tray,
   Menu,
   nativeImage,
+  Notification,
+  powerMonitor,
+  powerSaveBlocker,
   shell
 } = require('electron');
 const path = require('path');
@@ -17,8 +20,9 @@ const os = require('os');
 const crypto = require('crypto');
 const { execFile, execFileSync, spawn } = require('child_process');
 const { InputController } = require('./input-control');
+const { installHint, sessionType, systemEnv, isDesktopLocked, setDesktopLocked } = require('./linux-support');
 
-const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
+const isWayland = process.platform === 'linux' && sessionType() === 'wayland';
 if (isWayland) {
   // Enable PipeWire WebRTC screen capture on Ubuntu Wayland (fixes AnyDesk-style black screen)
   app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
@@ -41,6 +45,7 @@ const DEFAULT_ICE_SERVERS = [
 
 let mainWindow = null;
 let stopWaylandPortalFn = null;
+let unlockedByRemo = false; // lock again once the remote session is over
 let tray = null;
 let isQuitting = false;
 let inputController = null;
@@ -65,13 +70,16 @@ function defaultConfig() {
     autoStartOnBoot: false,
     minimizeToTray: true,
     unattendedEnabled: false,
+    allowRemoteUnlock: false,
     passwordSalt: null,
     passwordHash: null,
     waylandRestoreToken: null,
     defaultPermissions: { ...DEFAULT_PERMISSIONS },
     unattendedPermissions: { ...DEFAULT_PERMISSIONS, system: false },
     iceServers: DEFAULT_ICE_SERVERS,
-    recentDevices: []
+    recentDevices: [],
+    accessHistory: [],
+    theme: 'system'
   };
 }
 
@@ -247,7 +255,7 @@ function createTray() {
     trayIcon = nativeImage.createEmpty();
   }
   tray = new Tray(trayIcon);
-  tray.setToolTip('Remo — Remote Desktop');
+  tray.setToolTip('Remo');
   const cfg = loadConfig();
   const contextMenu = Menu.buildFromTemplate([
     {
@@ -307,8 +315,8 @@ function createWindow() {
     minWidth: 860,
     minHeight: 600,
     show: !startHidden,
-    backgroundColor: '#0b1120',
-    title: 'Remo — Remote Desktop',
+    backgroundColor: '#17191c',
+    title: 'Remo',
     icon: getIconPath(),
     autoHideMenuBar: true,
     webPreferences: {
@@ -348,10 +356,13 @@ function registerIpcHandlers() {
       autoStartLocalRelay: typeof partial.autoStartLocalRelay === 'boolean' ? partial.autoStartLocalRelay : cfg.autoStartLocalRelay,
       minimizeToTray: typeof partial.minimizeToTray === 'boolean' ? partial.minimizeToTray : cfg.minimizeToTray,
       unattendedEnabled: typeof partial.unattendedEnabled === 'boolean' ? partial.unattendedEnabled : cfg.unattendedEnabled,
+      allowRemoteUnlock: typeof partial.allowRemoteUnlock === 'boolean' ? partial.allowRemoteUnlock : cfg.allowRemoteUnlock,
       defaultPermissions: partial.defaultPermissions ? { ...DEFAULT_PERMISSIONS, ...partial.defaultPermissions } : cfg.defaultPermissions,
       unattendedPermissions: partial.unattendedPermissions ? { ...DEFAULT_PERMISSIONS, ...partial.unattendedPermissions } : cfg.unattendedPermissions,
       iceServers: Array.isArray(partial.iceServers) && partial.iceServers.length ? partial.iceServers : cfg.iceServers,
-      recentDevices: Array.isArray(partial.recentDevices) ? partial.recentDevices.slice(0, 12) : cfg.recentDevices
+      recentDevices: Array.isArray(partial.recentDevices) ? partial.recentDevices.slice(0, 12) : cfg.recentDevices,
+      accessHistory: Array.isArray(partial.accessHistory) ? partial.accessHistory.slice(0, 50) : cfg.accessHistory,
+      theme: ['system', 'light', 'dark'].includes(partial.theme) ? partial.theme : cfg.theme
     };
     saveConfig(updated);
     return sanitizeConfigForRenderer(updated);
@@ -404,8 +415,12 @@ function registerIpcHandlers() {
     }
   });
 
+  let activeDisplayId = null;
   let waylandPortalProc = null;
   let waylandPortalReady = false;
+  // While the user picks other displays, the new helper waits here and the old one keeps
+  // sharing. The remote side therefore still sees the desktop and can use the dialog.
+  let waylandPortalCandidate = null;
 
   function resolveWaylandHelperPath() {
     const unpacked = path.join(__dirname.replace('app.asar', 'app.asar.unpacked'), 'wayland-portal-helper.py');
@@ -426,7 +441,7 @@ function registerIpcHandlers() {
       'raise SystemExit(0 if all(Gst.ElementFactory.find(n) for n in need) else 1)'
     ].join('\n');
     try {
-      execFileSync('python3', ['-c', check], { stdio: 'ignore', timeout: 15000 });
+      execFileSync('python3', ['-c', check], { stdio: 'ignore', timeout: 15000, env: systemEnv() });
       return true;
     } catch {
       return false;
@@ -434,6 +449,39 @@ function registerIpcHandlers() {
   }
 
   const waylandPortalAvailable = isWaylandPortalAvailable();
+
+  // GNOME and KDE can control the pointer and keyboard through the portal. Sway, Hyprland
+  // and similar desktops only share the screen; there InputController does the input.
+  function hasRemoteDesktopPortal() {
+    try {
+      execFileSync(
+        'python3',
+        [
+          '-c',
+          [
+            'from gi.repository import Gio, GLib',
+            'b = Gio.bus_get_sync(Gio.BusType.SESSION, None)',
+            "a = GLib.Variant('(ss)', ('org.freedesktop.portal.RemoteDesktop', 'version'))",
+            "b.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.DBus.Properties', 'Get', a, None, 0, 5000, None)"
+          ].join('\n')
+        ],
+        { stdio: 'ignore', timeout: 8000, env: systemEnv() }
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const portalControlsInput = waylandPortalAvailable && hasRemoteDesktopPortal();
+  let portalStreams = [];
+  let portalDevices = 0;
+
+  // Lets the fallback input tool aim at the display that is being shared
+  function matchPortalDisplay(streamIndex) {
+    const position = portalStreams[Number(streamIndex || 0)]?.position;
+    const match = position && screen.getAllDisplays().find((d) => d.bounds.x === position[0] && d.bounds.y === position[1]);
+    activeDisplayId = match ? String(match.id) : null;
+  }
 
   function sendWaylandPortalCmd(obj) {
     if (!waylandPortalProc || !waylandPortalProc.stdin || waylandPortalProc.killed) return false;
@@ -472,15 +520,97 @@ function registerIpcHandlers() {
     }
   }
 
+  // The desktop drops the share when it locks, slightly before it reports the lock. That is
+  // not the user ending the share, so the remote session must survive it.
+  async function reportPortalStopped() {
+    for (let i = 0; i < 4 && lockTimer; i++) {
+      await checkLock();
+      if (locked) return;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (!waylandPortalProc) sendPortalEvent({ type: 'stopped' });
+  }
+
+  // --- Lock screen, watched only while someone is connected ---
+  let lockTimer = null;
+  let locked = false;
+  let sleepBlocker = null;
+
+  async function readLocked() {
+    if (process.platform === 'linux') return isDesktopLocked();
+    return powerMonitor.getSystemIdleState(1) === 'locked';
+  }
+
+  function lockInfo() {
+    return {
+      locked,
+      supportsUnlock: process.platform === 'linux',
+      canUnlock: process.platform === 'linux' && loadConfig().allowRemoteUnlock,
+      // X11 keeps showing the real lock screen, which the viewer can type into
+      hidesScreen: process.platform !== 'linux' || isWayland
+    };
+  }
+
+  async function checkLock() {
+    const now = await readLocked();
+    if (now === locked || !lockTimer) return;
+    locked = now;
+    if (locked) {
+      unlockedByRemo = false;
+      // Wayland ended this share already; the next one has to start fresh
+      if (waylandPortalCandidate) waylandPortalCandidate.kill();
+      stopWaylandPortal();
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('lock:changed', lockInfo());
+  }
+
+  ipcMain.handle('lock:watch', async (_e, enabled) => {
+    clearInterval(lockTimer);
+    lockTimer = null;
+    if (sleepBlocker !== null) powerSaveBlocker.stop(sleepBlocker);
+    sleepBlocker = null;
+    if (!enabled) {
+      if (unlockedByRemo) await setDesktopLocked(true);
+      unlockedByRemo = false;
+      return null;
+    }
+    // Without this the idle timer could lock the screen in the middle of a session
+    sleepBlocker = powerSaveBlocker.start('prevent-display-sleep');
+    lockTimer = setInterval(checkLock, 1000);
+    locked = await readLocked();
+    return lockInfo();
+  });
+
+  ipcMain.handle('lock:unlock', async () => {
+    if (!lockTimer || !lockInfo().canUnlock) return { ok: false, error: 'Remote unlock is turned off on that PC.' };
+    if (!(await readLocked())) return { ok: true };
+    if (await setDesktopLocked(false)) {
+      for (let i = 0; i < 20; i++) {
+        if (!(await readLocked())) {
+          unlockedByRemo = true;
+          // The viewer left while this was running
+          if (!lockTimer) {
+            unlockedByRemo = false;
+            await setDesktopLocked(true);
+          }
+          await checkLock();
+          return { ok: true };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+    return { ok: false, error: 'The desktop on that PC refused to unlock.' };
+  });
+
   // forcePicker: show the system picker even though a saved permission exists
   function startWaylandPortal(forcePicker = false) {
-    if (waylandPortalProc && !forcePicker) {
+    if (waylandPortalProc && (!forcePicker || !waylandPortalReady)) {
       // Reuse the approved session. If the dialog is still open, wait for it
       // instead of opening a second one.
       if (waylandPortalReady) sendWaylandPortalCmd({ cmd: 'resume' });
       return { ok: true };
     }
-    stopWaylandPortal();
+    if (waylandPortalCandidate) return { ok: true }; // the dialog is already open
     const helperPath = resolveWaylandHelperPath();
     if (!helperPath) {
       return { ok: false, error: 'wayland-portal-helper.py not found.' };
@@ -490,15 +620,22 @@ function registerIpcHandlers() {
     if (cfg.waylandRestoreToken && !forcePicker) {
       args.push(`--restore-token=${cfg.waylandRestoreToken}`);
     }
-    const proc = spawn('python3', args, { stdio: ['pipe', 'pipe', 'inherit'] });
-    waylandPortalProc = proc;
+    const proc = spawn('python3', args, { stdio: ['pipe', 'pipe', 'inherit'], env: systemEnv() });
+    if (waylandPortalProc) waylandPortalCandidate = proc;
+    else waylandPortalProc = proc;
     // A replaced helper can still emit events; they must not touch the current one.
     const isCurrent = () => waylandPortalProc === proc;
+    const isCandidate = () => waylandPortalCandidate === proc;
     const onGone = () => {
+      if (isCandidate()) {
+        waylandPortalCandidate = null;
+        sendPortalEvent({ type: 'picker-cancelled' });
+        return;
+      }
       if (!isCurrent()) return;
       waylandPortalReady = false;
       waylandPortalProc = null;
-      sendPortalEvent({ type: 'stopped' });
+      reportPortalStopped();
     };
 
     let buf = '';
@@ -508,15 +645,25 @@ function registerIpcHandlers() {
       const lines = buf.split('\n');
       buf = lines.pop();
       for (const line of lines) {
-        if (!isCurrent()) return;
+        if (!isCurrent() && !isCandidate()) return;
         let msg;
         try {
           msg = JSON.parse(line);
         } catch {
           continue;
         }
+        if (isCandidate()) {
+          if (msg.type !== 'ready') continue; // a cancelled dialog is reported by onGone
+          stopWaylandPortal();
+          waylandPortalCandidate = null;
+          waylandPortalProc = proc;
+        }
         if (msg.type === 'ready') {
           waylandPortalReady = true;
+          portalStreams = msg.streams || [];
+          portalDevices = Number(msg.devices) || 0;
+          matchPortalDisplay(msg.activeStreamIndex);
+          msg.totalDisplays = screen.getAllDisplays().length;
           if (msg.restoreToken) {
             const cur = loadConfig();
             if (cur.waylandRestoreToken !== msg.restoreToken) {
@@ -527,6 +674,7 @@ function registerIpcHandlers() {
           msg.permissionSaved = Boolean(msg.restoreToken);
           delete msg.restoreToken;
         }
+        if (msg.type === 'stream-changed') matchPortalDisplay(msg.activeStreamIndex);
         sendPortalEvent(msg);
       }
     });
@@ -536,15 +684,25 @@ function registerIpcHandlers() {
     return { ok: true };
   }
 
+  // A request that arrives while Remo sits in the tray would otherwise go unseen
+  ipcMain.handle('window:request-attention', (_e, title, body) => {
+    if (!mainWindow) return;
+    if (Notification.isSupported()) {
+      new Notification({ title: String(title).slice(0, 100), body: String(body).slice(0, 200), icon: getIconPath() }).show();
+    }
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.flashFrame(true);
+  });
+
   ipcMain.handle('system:diagnostics', () => {
     const diag = inputController.getDiagnostics();
-    if (waylandPortalAvailable) {
+    if (portalControlsInput) {
       // The portal handles input itself, so ydotool is not needed
       Object.assign(diag, { inputBackend: 'wayland-portal', inputReady: true, hints: [] });
-    } else if (isWayland) {
-      diag.hints.unshift(
-        'To stop repeated screen-share popups, install: sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good'
-      );
+    } else if (isWayland && !waylandPortalAvailable) {
+      // Without the helper it is unknown whether the portal could control input, so skip that hint
+      diag.hints = [`Remo asks to share the screen on every connection until you run this and restart it: ${installHint('capture')}`];
     }
     const cfg = loadConfig();
     return {
@@ -555,6 +713,7 @@ function registerIpcHandlers() {
       appVersion: app.getVersion(),
       waylandPipeWireEnabled: isWayland,
       waylandPortalAvailable,
+      displayCount: screen.getAllDisplays().length,
       hasWaylandRestoreToken: Boolean(cfg.waylandRestoreToken)
     };
   });
@@ -568,8 +727,6 @@ function registerIpcHandlers() {
   ipcMain.handle('wayland-portal:switch-stream', (_e, streamIndex) => {
     return sendWaylandPortalCmd({ cmd: 'switch_stream', streamIndex: Number(streamIndex || 0) });
   });
-
-  let activeDisplayId = null;
 
   function getActiveDisplay() {
     if (activeDisplayId) {
@@ -617,7 +774,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.on('input:event', (_e, event) => {
-    if (waylandPortalReady && waylandPortalProc) {
+    if (waylandPortalReady && waylandPortalProc && portalDevices) {
       sendWaylandPortalCmd({ cmd: 'input', event });
       return;
     }
@@ -653,7 +810,7 @@ function registerIpcHandlers() {
 
       if (process.platform === 'linux') {
         if (action === 'lock') {
-          execFile('loginctl', ['lock-session'], () => resolve({ ok: true }));
+          setDesktopLocked(true).then((ok) => resolve({ ok }));
         } else if (action === 'restart') {
           execFile('systemctl', ['reboot'], () => resolve({ ok: true }));
         } else if (action === 'shutdown') {
@@ -744,8 +901,16 @@ if (!singleInstanceLock) {
     });
   });
 
-  app.on('before-quit', async () => {
+  app.on('before-quit', async (event) => {
     isQuitting = true;
+    if (unlockedByRemo) {
+      // Leaving now could end the process before the lock command has run
+      event.preventDefault();
+      unlockedByRemo = false;
+      await setDesktopLocked(true);
+      app.quit();
+      return;
+    }
     if (stopWaylandPortalFn) stopWaylandPortalFn();
     if (inputController) inputController.dispose();
     if (localRelayInstance) await stopLocalRelay();

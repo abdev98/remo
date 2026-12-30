@@ -32,7 +32,7 @@ jobs:
             quick: --win portable
           - name: Linux
             os: ubuntu-latest
-            release: --linux AppImage deb
+            release: --linux AppImage deb rpm
             quick: --linux deb
     runs-on: ${{ matrix.os }}
     defaults:
@@ -57,6 +57,9 @@ jobs:
             ~/AppData/Local/electron/Cache
             ~/AppData/Local/electron-builder/Cache
           key: electron-${{ runner.os }}-${{ hashFiles('desktop-app/package-lock.json') }}
+
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends rpm
 
       - run: npm ci --prefer-offline --no-audit --no-fund
 
@@ -83,6 +86,7 @@ jobs:
             desktop-app/dist/*.exe
             desktop-app/dist/*.AppImage
             desktop-app/dist/*.deb
+            desktop-app/dist/*.rpm
 
   release:
     needs: build
@@ -101,3 +105,4 @@ jobs:
             artifacts/Remo-Windows/*.exe
             artifacts/Remo-Linux/*.AppImage
             artifacts/Remo-Linux/*.deb
+            artifacts/Remo-Linux/*.rpm

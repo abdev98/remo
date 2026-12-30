@@ -1,18 +1,30 @@
 const PERMISSION_DEFS = [
-  { key: 'view', label: 'View Screen', desc: 'See live desktop stream' },
-  { key: 'control', label: 'Mouse & Keyboard', desc: 'Move cursor, click & type' },
-  { key: 'clipboard', label: 'Clipboard Sync', desc: 'Copy & paste text across PCs' },
-  { key: 'fileTransfer', label: 'File Transfer', desc: 'Send & receive files (up to 25 MB)' },
-  { key: 'audio', label: 'System Audio', desc: 'Stream sound from host PC' },
-  { key: 'system', label: 'System Actions', desc: 'Lock, restart or shut down PC' }
+  { key: 'view', label: 'See the screen', desc: 'Live picture of your desktop' },
+  { key: 'control', label: 'Use mouse and keyboard', desc: 'Click and type on this PC' },
+  { key: 'clipboard', label: 'Share clipboard', desc: 'Copy text in both directions' },
+  { key: 'fileTransfer', label: 'Transfer files', desc: 'Up to 25 MB per file' },
+  { key: 'audio', label: 'Hear sound', desc: 'Not available on Wayland' },
+  { key: 'system', label: 'Power actions', desc: 'Lock, restart or shut down' }
 ];
+
+// Limits for the outgoing video, chosen by the viewer
+const QUALITY = {
+  sharp: { maxBitrate: 12000000, scaleResolutionDownBy: 1, hint: 'detail' },
+  balanced: { maxBitrate: 5000000, scaleResolutionDownBy: 1, hint: 'detail' },
+  smooth: { maxBitrate: 1500000, scaleResolutionDownBy: 1.5, hint: 'motion' }
+};
+
+const REQUEST_TIMEOUT_MS = 60000;
 
 const MAX_FILE_BASE64 = 36 * 1024 * 1024; // 25 MB file, base64 encoded
 const FILE_CHUNK_SIZE = 4 * 1024 * 1024; // relay rejects messages above 16 MB
 
 const state = {
   pendingConnect: null, // { targetId, sessionId } of the request we sent
-  portalPickerOpen: false,
+  connectTimer: null,
+  requestTimer: null,
+  statsTimer: null,
+  online: new Map(), // deviceId -> boolean, from the relay
   config: null,
   diagnostics: null,
   ws: null,
@@ -134,7 +146,7 @@ function connectRelay() {
   try {
     ws = new WebSocket(url);
   } catch (err) {
-    setRelayStatus('offline', 'Invalid Relay URL');
+    setRelayStatus('offline', 'Relay address is invalid');
     return;
   }
 
@@ -170,12 +182,12 @@ function connectRelay() {
       clearInterval(state.pingTimer);
       state.pingTimer = null;
     }
-    setRelayStatus('offline', 'Relay Offline');
+    setRelayStatus('offline', 'Offline');
     state.reconnectTimer = setTimeout(connectRelay, 4000);
   };
 
   ws.onerror = () => {
-    setRelayStatus('offline', 'Relay Error');
+    setRelayStatus('offline', 'Cannot reach relay');
   };
 }
 
@@ -186,7 +198,14 @@ function isFromPeer(session, msg) {
 async function handleRelayMessage(msg) {
   switch (msg.type) {
     case 'registered':
-      setRelayStatus('online', 'Ready (Online)');
+      setRelayStatus('online', 'Online');
+      checkRecentsOnline();
+      break;
+
+    case 'lookup-result':
+      state.online.set(msg.targetId, Boolean(msg.online));
+      renderRecents();
+      if (msg.online && state.hostSession?.peerId === msg.targetId) state.hostSession.missedChecks = 0;
       break;
 
     case 'connect-request':
@@ -202,20 +221,19 @@ async function handleRelayMessage(msg) {
       ) {
         break;
       }
-      state.pendingConnect = null;
+      finishConnectAttempt();
       await handleViewerAccepted(msg);
       break;
 
     case 'connect-reject':
       if (!state.pendingConnect || state.pendingConnect.targetId !== msg.fromId) break;
-      state.pendingConnect = null;
-      state.el.connectFeedback.textContent = msg.reason || 'Connection rejected.';
-      toast(msg.reason || 'Connection rejected.', 'error');
+      finishConnectAttempt(msg.reason || 'The request was declined.');
       break;
 
     case 'peer-offline':
-      state.el.connectFeedback.textContent = msg.message || 'Device is offline.';
-      toast('Target device is offline or not connected to the same relay.', 'error');
+      if (state.pendingConnect?.targetId === msg.targetId) {
+        finishConnectAttempt('That device is offline or uses a different relay.');
+      }
       if (state.viewerSession && state.viewerSession.peerId === msg.targetId) {
         closeViewerSession(false);
       }
@@ -225,14 +243,14 @@ async function handleRelayMessage(msg) {
       if (isFromPeer(state.viewerSession, msg)) {
         state.viewerSession.permissions = msg.permissions || {};
         updateViewerPermissionsUI();
-        toast('Remote host updated your permissions.');
+        toast('Your permissions were changed.');
       }
       break;
 
     case 'session-end':
       if (state.hostSession && state.hostSession.peerId === msg.fromId) {
         closeHostSession(false);
-        toast(msg.reason || 'Remote viewer disconnected.');
+        toast('The other device disconnected.');
       }
       if (state.viewerSession && state.viewerSession.peerId === msg.fromId) {
         closeViewerSession(false);
@@ -261,16 +279,23 @@ async function handleIncomingRequest(msg) {
   if (state.config.unattendedEnabled && state.config.hasPassword && msg.password) {
     const valid = await window.remoAPI.verifyPassword(msg.password);
     if (valid) {
-      toast(`Unattended access granted to ${msg.fromName} (${formatId(msg.fromId)})`);
+      toast(`${msg.fromName} connected with the password.`);
       await acceptIncomingSession(msg, { ...state.config.unattendedPermissions }, true);
       return;
     }
   }
 
-  // Otherwise show manual approval modal with customizable permissions
+  // Only one request can be on screen. Swapping it would let a second device receive
+  // the approval meant for the first.
+  const pending = state.pendingIncomingRequest;
+  if (pending && pending.fromId !== msg.fromId) {
+    rejectRequest(msg, 'This PC is answering another request.');
+    return;
+  }
+
   state.pendingIncomingRequest = msg;
-  state.el.reqPeerTitle.textContent = `${msg.fromName || 'Remote device'} wants to connect`;
-  state.el.reqPeerMeta.textContent = `ID: ${formatId(msg.fromId)} • ${msg.fromPlatform || 'Unknown OS'}`;
+  state.el.reqPeerTitle.textContent = `${msg.fromName || 'A device'} wants to connect`;
+  state.el.reqPeerMeta.textContent = `${formatId(msg.fromId)}, ${msg.fromPlatform || 'unknown system'}`;
   buildPermissionGrid(state.el.modalPermsGrid, state.config.defaultPermissions, 'modalPerm');
   // On Wayland, listing screens opens the system share dialog, so it popped up on every
   // request before anyone clicked Accept. The portal picks the screen there instead.
@@ -278,11 +303,29 @@ async function handleIncomingRequest(msg) {
   state.el.reqScreenField.classList.toggle('hidden', onWayland);
   if (!onWayland) await populateScreenSelect(state.el.reqScreenSelect);
   state.el.requestModal.classList.remove('hidden');
+  window.remoAPI.requestAttention(state.el.reqPeerTitle.textContent, 'Open Remo to accept or decline.');
+  clearTimeout(state.requestTimer);
+  state.requestTimer = setTimeout(() => {
+    const req = closeRequestModal();
+    if (req) rejectRequest(req, 'Nobody answered the request.');
+  }, REQUEST_TIMEOUT_MS);
+}
+
+function closeRequestModal() {
+  clearTimeout(state.requestTimer);
+  const req = state.pendingIncomingRequest;
+  state.pendingIncomingRequest = null;
+  state.el.requestModal.classList.add('hidden');
+  return req;
+}
+
+function rejectRequest(req, reason) {
+  sendWS({ type: 'connect-reject', targetId: req.fromId, sessionId: req.sessionId, reason });
 }
 
 function formatScreenLabel(src, idx) {
   const num = src.index || idx + 1;
-  return src.isPrimary ? `Screen ${num} (Primary)` : `Screen ${num}`;
+  return src.isPrimary ? `Display ${num} (main)` : `Display ${num}`;
 }
 
 async function populateScreenSelect(selectEl, selectedId = null, preloadedSources = null, includeReselect = false) {
@@ -299,20 +342,20 @@ async function populateScreenSelect(selectEl, selectedId = null, preloadedSource
   if (!sources.length) {
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = 'Screen 1';
+    opt.textContent = 'Display 1';
     selectEl.appendChild(opt);
     return sources;
   }
   sources.forEach((s, idx) => {
     const opt = document.createElement('option');
     opt.value = s.id;
-    opt.textContent = formatScreenLabel(s, idx);
+    opt.textContent = s.label || formatScreenLabel(s, idx);
     selectEl.appendChild(opt);
   });
   if (includeReselect) {
     const opt = document.createElement('option');
     opt.value = '__reselect__';
-    opt.textContent = 'Change / Pick Screen…';
+    opt.textContent = 'Choose displays…';
     selectEl.appendChild(opt);
   }
   const target = selectedId && sources.some((s) => s.id === selectedId) ? selectedId : sources[0].id;
@@ -335,7 +378,9 @@ function sendScreensListToPeer(session) {
   sendDataToPeer(session, {
     kind: 'screens-list',
     screens: session.screens,
-    activeSourceId: session.activeSourceId || ''
+    activeSourceId: session.activeSourceId || '',
+    // On Wayland only displays ticked in the system dialog are available
+    totalDisplays: session.totalDisplays || session.screens.length
   });
 }
 
@@ -358,9 +403,15 @@ async function acceptIncomingSession(req, permissions, unattended = false, prefe
     fallbackTimer: null,
     fallbackCanvas: null,
     pressed: new Map(),
-    incomingFile: null
+    startedAt: Date.now(),
+    quality: 'balanced',
+    incomingFile: null,
+    lock: null,
+    missedChecks: 0,
+    aliveTimer: null
   };
   state.hostSession = session;
+  session.aliveTimer = setInterval(() => checkViewerAlive(session), 10000);
 
   sendWS({
     type: 'connect-accept',
@@ -372,14 +423,60 @@ async function acceptIncomingSession(req, permissions, unattended = false, prefe
 
   showIncomingBanner(session);
 
+  const lock = await window.remoAPI.watchLock(true);
+  if (state.hostSession !== session) return;
+  session.lock = lock;
+  sendLockState(session);
+
   if (session.permissions.view) {
     await startHostMediaAndRTC(session, preferredSourceId);
   }
 }
 
+// A viewer that crashed or lost its network never says goodbye. The session has to end anyway,
+// or a PC that was unlocked for it would stay open.
+function checkViewerAlive(session) {
+  if (session.pc?.connectionState === 'connected') {
+    session.missedChecks = 0;
+    return;
+  }
+  session.missedChecks += 1; // reset when the relay answers that the viewer is online
+  if (session.missedChecks > 3) {
+    closeHostSession(true);
+    toast('The other device lost its connection.');
+    return;
+  }
+  sendWS({ type: 'lookup', targetId: session.peerId });
+}
+
+function isScreenHidden(session) {
+  return Boolean(session.lock?.locked && session.lock.hidesScreen);
+}
+
+function sendLockState(session) {
+  if (!session.permissions.view) return;
+  sendDataToPeer(session, {
+    kind: 'lock-state',
+    locked: isScreenHidden(session),
+    supportsUnlock: Boolean(session.lock?.supportsUnlock),
+    canUnlock: Boolean(session.lock?.canUnlock && session.permissions.control)
+  });
+}
+
+async function handleLockChanged(lock) {
+  const session = state.hostSession;
+  if (!session) return;
+  const wasHidden = isScreenHidden(session);
+  session.lock = lock;
+  sendLockState(session);
+  if (!wasHidden || isScreenHidden(session) || !session.permissions.view) return;
+  if (!session.pc) await startHostMediaAndRTC(session);
+  else if (session.mode === 'wayland-portal') await window.remoAPI.startWaylandPortal();
+}
+
 function showIncomingBanner(session) {
   state.el.incomingPeerLabel.textContent = `${session.peerName} (${formatId(session.peerId)})`;
-  state.el.incomingPeerMode.textContent = session.unattended ? 'Unattended password login' : 'Manual approval session';
+  state.el.incomingPeerMode.textContent = session.unattended ? 'Connected with the password' : 'Connected with your approval';
   state.el.livePermToggles.querySelectorAll('input[data-live-perm]').forEach((input) => {
     const key = input.dataset.livePerm;
     input.checked = Boolean(session.permissions[key]);
@@ -431,8 +528,9 @@ async function handleWaylandPortalEvent(msg) {
 
   switch (msg.type) {
     case 'ready':
-      state.portalPickerOpen = false;
-      if (msg.permissionSaved && !msg.resumed) {
+      if (!msg.resumed && msg.totalDisplays > msg.streams.length) {
+        toast(`Sharing ${msg.streams.length} of ${msg.totalDisplays} displays. Use "Choose displays" to add the rest.`);
+      } else if (msg.permissionSaved && !msg.resumed) {
         toast('Screen permission saved. Remo will not ask again.');
       }
       if (!session) {
@@ -440,12 +538,13 @@ async function handleWaylandPortalEvent(msg) {
         await window.remoAPI.pauseWaylandPortal();
         return;
       }
+      session.totalDisplays = msg.totalDisplays;
       session.screens = (msg.streams || []).map((s, idx) => ({
         id: s.id,
         display_id: String(s.node_id),
         index: s.index || idx + 1,
         isPrimary: Boolean(s.isPrimary),
-        label: s.label || `Screen ${idx + 1}`
+        label: s.label || `Display ${idx + 1}`
       }));
       await setActivePortalStream(session, msg.activeStreamIndex);
       break;
@@ -463,13 +562,14 @@ async function handleWaylandPortalEvent(msg) {
       break;
 
     case 'stopped':
-      if (state.portalPickerOpen) {
-        // The picker was cancelled: go back to the screen that was already approved
-        state.portalPickerOpen = false;
-        if (session) await window.remoAPI.startWaylandPortal();
-      } else if (session) {
+      if (session) {
         closeHostSession(true, 'Screen sharing was declined or stopped on the remote PC.');
       }
+      break;
+
+    case 'picker-cancelled':
+      toast('Shared displays were not changed.');
+      if (session) sendDataToPeer(session, { kind: 'notice', text: 'The display dialog was closed. Nothing changed.' });
       break;
 
     default:
@@ -524,6 +624,8 @@ async function startHostMediaAndRTC(session, preferredSourceId = null) {
   if (portalMode) {
     session.mode = 'wayland-portal';
     session.stream = new MediaStream([createPortalTrack(session)]);
+  } else if (state.diagnostics.sessionType === 'wayland' && isScreenHidden(session)) {
+    return; // nothing can be captured yet; handleLockChanged starts it after the unlock
   } else {
     try {
       const captured = await captureHostStream(Boolean(session.permissions.audio), preferredSourceId);
@@ -554,6 +656,7 @@ async function startHostMediaAndRTC(session, preferredSourceId = null) {
   session.dc = dc;
   dc.onopen = () => {
     sendScreensListToPeer(session);
+    sendLockState(session);
   };
   dc.onmessage = (e) => {
     try {
@@ -581,12 +684,11 @@ async function startHostMediaAndRTC(session, preferredSourceId = null) {
     if (!state.hostSession || state.hostSession.sessionId !== session.sessionId) return;
     if (pc.connectionState === 'connected') {
       stopHostFallbackStream(session);
-      state.el.incomingPeerMode.textContent = session.unattended
-        ? 'Unattended • Direct P2P'
-        : 'Connected • Direct P2P';
+      state.el.incomingPeerMode.textContent = 'Direct connection';
+      applyQuality(session);
     } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
       startHostFallbackStream(session);
-      state.el.incomingPeerMode.textContent = 'Connected • Relay Fallback';
+      state.el.incomingPeerMode.textContent = 'Connected through the relay';
     }
   };
 
@@ -599,7 +701,8 @@ async function startHostMediaAndRTC(session, preferredSourceId = null) {
     data: { kind: 'offer', sdp: pc.localDescription }
   });
 
-  if (portalMode) {
+  // While locked the desktop refuses to share; handleLockChanged starts it after the unlock
+  if (portalMode && !isScreenHidden(session)) {
     const started = await window.remoAPI.startWaylandPortal();
     if (!started?.ok) {
       toast(`Wayland Portal failed to start: ${started?.error || 'unknown'}`, 'error');
@@ -630,7 +733,7 @@ function startHostFallbackStream(session) {
 
   session.fallbackTimer = setInterval(() => {
     if (!state.hostSession || state.hostSession.sessionId !== session.sessionId) return;
-    if (!session.permissions.view || video.videoWidth === 0) return;
+    if (!session.permissions.view || isScreenHidden(session) || video.videoWidth === 0) return;
     // On a slow link skip frames instead of building up delay
     if (!state.ws || state.ws.bufferedAmount > 500000) return;
 
@@ -673,7 +776,7 @@ async function handleHostControlPayload(payload) {
     case 'clipboard-set':
       if (session.permissions.clipboard) {
         await window.remoAPI.writeClipboard(payload.text);
-        toast('Clipboard updated from remote device.');
+        toast('The other device updated your clipboard.');
       }
       break;
 
@@ -702,6 +805,16 @@ async function handleHostControlPayload(payload) {
       }
       break;
 
+    case 'unlock':
+      if (session.permissions.view && session.permissions.control) {
+        const res = await window.remoAPI.unlockDesktop();
+        if (!res.ok && state.hostSession === session) {
+          sendDataToPeer(session, { kind: 'notice', text: res.error });
+          sendLockState(session); // gives the viewer its button back
+        }
+      }
+      break;
+
     case 'get-screens':
       if (session.permissions.view) {
         // On Wayland every new source query opens the system dialog
@@ -712,6 +825,13 @@ async function handleHostControlPayload(payload) {
           session.screens = serializeScreensList(sources);
           sendScreensListToPeer(session);
         }
+      }
+      break;
+
+    case 'set-quality':
+      if (Object.hasOwn(QUALITY, payload.quality)) {
+        session.quality = payload.quality;
+        await applyQuality(session);
       }
       break;
 
@@ -726,9 +846,53 @@ async function handleHostControlPayload(payload) {
   }
 }
 
+async function applyQuality(session) {
+  const sender = session.pc?.getSenders().find((item) => item.track?.kind === 'video');
+  if (!sender) return;
+  const { hint, ...limits } = QUALITY[session.quality];
+  sender.track.contentHint = hint;
+  const params = sender.getParameters();
+  if (!params.encodings?.length) return; // not negotiated yet; applied again once connected
+  Object.assign(params.encodings[0], limits);
+  try {
+    await sender.setParameters(params);
+  } catch {
+    // the connection closed meanwhile
+  }
+}
+
+async function sendFileToPeer(session, file) {
+  const sendPayload = (payload) =>
+    sendWS({ type: 'relay-data', targetId: session.peerId, sessionId: session.sessionId, payload });
+  const { name, base64Data } = file;
+  if (base64Data.length <= FILE_CHUNK_SIZE) {
+    sendPayload({ kind: 'file', name, base64Data });
+  } else {
+    const transferId = randomHex(8);
+    const total = Math.ceil(base64Data.length / FILE_CHUNK_SIZE);
+    for (let index = 0; index < total; index++) {
+      const data = base64Data.slice(index * FILE_CHUNK_SIZE, (index + 1) * FILE_CHUNK_SIZE);
+      sendPayload({ kind: 'file-chunk', transferId, index, total, name, data });
+    }
+  }
+  toast(`Sent ${name}`);
+}
+
+async function chooseAndSendFile(getSession) {
+  if (!getSession()?.permissions.fileTransfer) return;
+  const file = await window.remoAPI.chooseAndReadFile();
+  if (!file) return;
+  if (file.error) {
+    toast(file.error, 'error');
+    return;
+  }
+  const session = getSession(); // it may have ended while the dialog was open
+  if (session) await sendFileToPeer(session, file);
+}
+
 async function saveIncomingFile(name, base64Data) {
   const res = await window.remoAPI.saveReceivedFile(name, base64Data);
-  if (res.ok) toast(`File saved: ${name}`);
+  if (res.ok) toast(`Saved ${name}`);
 }
 
 async function receiveFileChunk(session, { transferId, index, total, name, data }) {
@@ -751,17 +915,16 @@ async function switchHostScreen(session, sourceId, requestedByViewer = false) {
   if (!session || !session.permissions.view) return;
   if (session.mode === 'wayland-portal') {
     if (sourceId === '__reselect__') {
-      // Only from the host's own menu: a remote viewer cannot answer the dialog
-      if (requestedByViewer) return;
-      state.portalPickerOpen = true;
+      // The current displays stay shared while the dialog is open, so a viewer with control
+      // sees the dialog and can answer it. A view-only viewer may not open it.
+      if (requestedByViewer && !session.permissions.control) return;
       await window.remoAPI.startWaylandPortal(true);
       return;
     }
     const idx = (session.screens || []).findIndex((s) => s.id === sourceId);
     if (idx < 0) return;
     await window.remoAPI.switchWaylandStream(idx);
-    const label = session.screens[idx]?.label || `Screen ${idx + 1}`;
-    toast(requestedByViewer ? `Remote switched to ${label}` : `Sharing ${label}`);
+    toast(`Sharing ${session.screens[idx].label}`);
     return;
   }
   try {
@@ -788,6 +951,7 @@ async function switchHostScreen(session, sourceId, requestedByViewer = false) {
     }
     session.stream = new MediaStream([newVideoTrack, ...audioTracks]);
     applyMediaPermissions(session);
+    applyQuality(session);
 
     session.screens = serializeScreensList(captured.sources);
     session.activeSourceId = captured.activeSource.id;
@@ -802,7 +966,7 @@ async function switchHostScreen(session, sourceId, requestedByViewer = false) {
 
     sendScreensListToPeer(session);
     const label = formatScreenLabel(captured.activeSource, (captured.activeSource.index || 1) - 1);
-    toast(requestedByViewer ? `Remote switched to ${label}` : `Sharing ${label}`);
+    toast(`Sharing ${label}`);
   } catch (err) {
     toast(`Failed to switch screen: ${err.message}`, 'error');
   }
@@ -826,7 +990,10 @@ function releaseAllInput(session) {
 function closeHostSession(notifyPeer = true, reason = 'Host ended the session.') {
   const session = state.hostSession;
   if (!session) return;
+  clearInterval(session.aliveTimer);
   releaseAllInput(session);
+  window.remoAPI.watchLock(false); // also locks the PC again if it was unlocked remotely
+  addHistory(session);
   if (notifyPeer) {
     sendWS({
       type: 'session-end',
@@ -860,8 +1027,6 @@ function closeHostSession(notifyPeer = true, reason = 'Host ended the session.')
 // VIEWER FLOW (Outgoing)
 // =======================
 async function handleViewerAccepted(msg) {
-  state.el.connectFeedback.textContent = '';
-
   const session = {
     sessionId: msg.sessionId,
     peerId: msg.fromId,
@@ -871,7 +1036,7 @@ async function handleViewerAccepted(msg) {
     dc: null,
     controlEnabled: true,
     fitMode: true,
-    transport: 'Negotiating…'
+    transport: 'Connecting'
   };
   state.viewerSession = session;
 
@@ -879,38 +1044,115 @@ async function handleViewerAccepted(msg) {
   saveRecentDevice(session.peerId, session.peerName);
 
   // Open viewer overlay
-  state.el.viewerPeerName.textContent = `${session.peerName} (${formatId(session.peerId)})`;
-  state.el.viewerTransportBadge.textContent = msg.unattended ? 'Unattended • Connecting…' : 'Connecting…';
+  state.el.viewerPeerName.textContent = session.peerName;
+  state.el.viewerTransportBadge.textContent = 'Connecting';
+  state.el.viewerStats.textContent = '';
+  state.el.viewerDisplays.replaceChildren();
+  state.el.viewerMoreDisplaysBtn.classList.add('hidden');
+  state.el.viewerQualitySelect.value = 'balanced';
   state.el.remoteFallbackImg.classList.add('hidden');
   state.el.remoteVideo.classList.remove('hidden');
-  state.el.viewerStatusOverlay.classList.remove('hidden');
-  state.el.viewerStatusOverlayText.textContent = session.permissions.view
-    ? 'Establishing video stream…'
-    : 'Screen view permission was not granted by the host.';
+  showViewerStatus(
+    session.permissions.view ? 'Waiting for the picture…' : 'The other PC did not allow viewing its screen.'
+  );
   state.el.viewerOverlay.classList.remove('hidden');
   document.activeElement?.blur(); // otherwise keys keep going to the connect form
   updateViewerPermissionsUI();
+  clearInterval(state.statsTimer);
+  state.statsTimer = setInterval(updateViewerStats, 1000);
+}
+
+function showViewerStatus(text, canUnlock = false) {
+  state.el.viewerStatusOverlayText.textContent = text;
+  state.el.viewerUnlockBtn.classList.toggle('hidden', !canUnlock);
+  state.el.viewerUnlockBtn.disabled = false;
+  state.el.viewerStatusOverlay.classList.remove('hidden');
+}
+
+// The last picture before the lock is stale, so the notice stays until a new one arrives
+function hideViewerStatus() {
+  if (!state.viewerSession?.remoteLocked) state.el.viewerStatusOverlay.classList.add('hidden');
+}
+
+function handleRemoteLock({ locked, canUnlock, supportsUnlock }) {
+  const s = state.viewerSession;
+  const wasLocked = Boolean(s.remoteLocked);
+  s.remoteLocked = Boolean(locked);
+  if (locked) {
+    state.releaseHeldInput();
+    let help = '';
+    if (!supportsUnlock) help = ' Someone has to unlock it there.';
+    else if (!canUnlock) help = ' To unlock it from here, turn on "Unlock this PC remotely" under Access on that PC and allow control.';
+    showViewerStatus(`The remote PC is locked.${help}`, canUnlock);
+  } else if (wasLocked) {
+    showViewerStatus('Unlocked. Waiting for the picture…');
+    state.el.remoteVideo.requestVideoFrameCallback(hideViewerStatus);
+  }
 }
 
 function updateViewerPermissionsUI() {
   const s = state.viewerSession;
   if (!s) return;
   const p = s.permissions;
-  const activeLabels = PERMISSION_DEFS.filter((d) => p[d.key]).map((d) => d.label);
-  state.el.viewerPermsSummary.textContent = activeLabels.length
-    ? `Allowed: ${activeLabels.join(', ')}`
-    : 'No permissions granted';
-
   state.el.viewerStage.classList.toggle('controlling', Boolean(p.control && s.controlEnabled));
   state.el.viewerControlToggleBtn.disabled = !p.control;
-  state.el.viewerControlToggleBtn.textContent = !p.control
-    ? 'Control: Locked'
-    : s.controlEnabled
-      ? 'Control: ON'
-      : 'Control: OFF';
-  state.el.viewerClipboardBtn.disabled = !p.clipboard;
+  state.el.viewerControlToggleBtn.textContent = p.control && s.controlEnabled ? 'Control on' : 'View only';
+  state.el.viewerKeysSelect.disabled = !p.control;
+  state.el.viewerClipboardSelect.disabled = !p.clipboard;
   state.el.viewerSendFileBtn.disabled = !p.fileTransfer;
   state.el.viewerSystemActionSelect.disabled = !p.system;
+}
+
+async function updateViewerStats() {
+  const pc = state.viewerSession?.pc;
+  if (!pc || pc.connectionState !== 'connected') {
+    state.el.viewerStats.textContent = '';
+    return;
+  }
+  const parts = [];
+  for (const stat of (await pc.getStats()).values()) {
+    if (stat.type === 'candidate-pair' && stat.nominated && stat.currentRoundTripTime !== undefined) {
+      parts.unshift(`${Math.round(stat.currentRoundTripTime * 1000)} ms`);
+    }
+    if (stat.type === 'inbound-rtp' && stat.kind === 'video' && stat.frameWidth) {
+      parts.push(`${Math.round(stat.framesPerSecond || 0)} fps`, `${stat.frameWidth} × ${stat.frameHeight}`);
+    }
+  }
+  state.el.viewerStats.textContent = parts.map((part) => `, ${part}`).join('');
+}
+
+function switchRemoteDisplay(sourceId) {
+  const s = state.viewerSession;
+  if (!s || !s.permissions.view) return;
+  state.releaseHeldInput(); // a held button must not carry over to the other display
+  sendDataToPeer(s, { kind: 'switch-screen', sourceId });
+}
+
+function renderRemoteDisplays(payload) {
+  const s = state.viewerSession;
+  s.screens = Array.isArray(payload.screens) ? payload.screens : [];
+  state.el.viewerDisplays.replaceChildren(
+    ...s.screens.map((screenInfo, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = s.screens.length > 3 ? String(idx + 1) : `Display ${idx + 1}`;
+      btn.title = `${screenInfo.label || btn.textContent} (Ctrl+Alt+${idx + 1})`;
+      btn.setAttribute('aria-pressed', String(screenInfo.id === payload.activeSourceId));
+      btn.addEventListener('click', () => switchRemoteDisplay(screenInfo.id));
+      return btn;
+    })
+  );
+  const missing = Number(payload.totalDisplays) > s.screens.length;
+  state.el.viewerMoreDisplaysBtn.classList.toggle('hidden', !missing || !s.permissions.control);
+}
+
+function sendKeyCombo(combo) {
+  const s = state.viewerSession;
+  if (!s || !s.permissions.control) return;
+  const codes = { Alt: 'AltLeft', Meta: 'MetaLeft', Control: 'ControlLeft', Shift: 'ShiftLeft' };
+  const keys = combo.split('+').map((key) => ({ key, code: codes[key] || key }));
+  keys.forEach((k) => sendDataToPeer(s, { kind: 'input', event: { kind: 'keydown', ...k } }));
+  keys.reverse().forEach((k) => sendDataToPeer(s, { kind: 'input', event: { kind: 'keyup', ...k } }));
 }
 
 async function handleSignalMessage(msg) {
@@ -941,7 +1183,7 @@ async function handleSignalMessage(msg) {
         state.el.remoteFallbackImg.classList.add('hidden');
         state.el.remoteVideo.classList.remove('hidden');
         // Hide the "connecting" notice only once a picture really arrives
-        state.el.remoteVideo.onloadeddata = () => state.el.viewerStatusOverlay.classList.add('hidden');
+        state.el.remoteVideo.onloadeddata = hideViewerStatus;
       }
     };
 
@@ -959,17 +1201,18 @@ async function handleSignalMessage(msg) {
     pc.onconnectionstatechange = () => {
       if (!state.viewerSession || state.viewerSession.sessionId !== sessionId) return;
       if (pc.connectionState === 'connected') {
-        session.transport = 'Direct P2P';
-        state.el.viewerTransportBadge.textContent = 'Direct P2P';
+        session.transport = 'Direct';
+        state.el.viewerTransportBadge.textContent = 'Direct';
         // Relay frames may have been showing; go back to the live video
         if (state.el.remoteVideo.srcObject) {
           state.el.remoteFallbackImg.classList.add('hidden');
           state.el.remoteVideo.classList.remove('hidden');
-          state.el.viewerStatusOverlay.classList.add('hidden');
+          // Without a decoded frame there is only black to show; onloadeddata takes over
+          if (state.el.remoteVideo.videoWidth) hideViewerStatus();
         }
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        session.transport = 'Relay Fallback';
-        state.el.viewerTransportBadge.textContent = 'Relay Fallback';
+        session.transport = 'Relay';
+        state.el.viewerTransportBadge.textContent = 'Relay';
       }
     };
 
@@ -1031,33 +1274,25 @@ async function handleViewerDataPayload(payload) {
     state.el.remoteVideo.classList.add('hidden');
     state.el.remoteFallbackImg.classList.remove('hidden');
     state.el.remoteFallbackImg.src = payload.dataUrl;
-    state.el.viewerStatusOverlay.classList.add('hidden');
-    if (state.viewerSession && state.viewerSession.transport === 'Direct P2P') {
-      state.el.viewerTransportBadge.textContent = 'Direct P2P';
-    } else {
-      state.el.viewerTransportBadge.textContent = 'Relay Fallback';
-    }
+    hideViewerStatus();
+    state.el.viewerTransportBadge.textContent = 'Relay';
   } else if (payload.kind === 'clipboard-value') {
+    // Only when we asked: the other PC must not overwrite our clipboard on its own
+    const s = state.viewerSession;
+    if (!s?.clipboardRequested) return;
+    s.clipboardRequested = false;
     await window.remoAPI.writeClipboard(payload.text);
-    toast('Clipboard synced from remote PC.');
+    toast('Remote clipboard copied to this PC.');
   } else if (payload.kind === 'screens-list') {
-    const screens = Array.isArray(payload.screens) ? payload.screens : [];
-    const sel = state.el.viewerScreenSelect;
-    if (sel && screens.length) {
-      sel.innerHTML = '';
-      screens.forEach((s, idx) => {
-        const opt = document.createElement('option');
-        opt.value = s.id;
-        opt.textContent = s.label || `Screen ${s.index || idx + 1}`;
-        sel.appendChild(opt);
-      });
-      if (payload.activeSourceId && screens.some((s) => s.id === payload.activeSourceId)) {
-        sel.value = payload.activeSourceId;
-      } else {
-        sel.value = screens[0].id;
-      }
-      sel.disabled = screens.length <= 1;
-    }
+    renderRemoteDisplays(payload);
+  } else if (payload.kind === 'lock-state') {
+    handleRemoteLock(payload);
+  } else if (payload.kind === 'notice') {
+    toast(String(payload.text || '').slice(0, 200));
+  } else if (payload.kind === 'file' && state.viewerSession.permissions.fileTransfer) {
+    await saveIncomingFile(payload.name, payload.base64Data);
+  } else if (payload.kind === 'file-chunk' && state.viewerSession.permissions.fileTransfer) {
+    await receiveFileChunk(state.viewerSession, payload);
   }
 }
 
@@ -1083,6 +1318,8 @@ function closeViewerSession(notifyPeer = true) {
   const s = state.viewerSession;
   if (!s) return;
   state.releaseHeldInput();
+  clearInterval(state.statsTimer);
+  if (document.fullscreenElement) document.exitFullscreen();
   if (notifyPeer) {
     sendWS({
       type: 'session-end',
@@ -1146,7 +1383,7 @@ function bindRemoteInputEvents() {
 
   const canControl = () => {
     const s = state.viewerSession;
-    return Boolean(s && s.permissions.control && s.controlEnabled);
+    return Boolean(s && s.permissions.control && s.controlEnabled && !s.remoteLocked);
   };
   const sendInput = (event) => {
     if (canControl()) sendDataToPeer(state.viewerSession, { kind: 'input', event });
@@ -1248,6 +1485,12 @@ function bindRemoteInputEvents() {
   window.addEventListener('keydown', (e) => {
     if (!canControl() || typingLocally()) return;
     e.preventDefault();
+    const digit = /^Digit([1-9])$/.exec(e.code);
+    if (digit && e.ctrlKey && e.altKey) {
+      const target = state.viewerSession.screens?.[digit[1] - 1];
+      if (target) switchRemoteDisplay(target.id);
+      return;
+    }
     heldKeys.set(e.code, e.key);
     sendInput({ kind: 'keydown', key: e.key, code: e.code });
   });
@@ -1266,37 +1509,177 @@ function bindRemoteInputEvents() {
 // =======================
 // RECENTS & SETTINGS UI
 // =======================
-async function saveRecentDevice(id, name) {
-  const recents = (state.config.recentDevices || []).filter((r) => r.id !== id);
-  recents.unshift({ id, name: name || 'Remo Device', lastUsed: new Date().toISOString() });
-  state.config = await window.remoAPI.saveConfig({ recentDevices: recents.slice(0, 12) });
+async function updateRecents(recentDevices) {
+  state.config = await window.remoAPI.saveConfig({ recentDevices });
   renderRecents();
 }
 
+async function saveRecentDevice(id, name) {
+  const all = state.config.recentDevices || [];
+  const alias = all.find((r) => r.id === id)?.alias;
+  await updateRecents([{ id, name, alias, lastUsed: new Date().toISOString() }, ...all.filter((r) => r.id !== id)]);
+}
+
+function checkRecentsOnline() {
+  for (const { id } of state.config.recentDevices || []) sendWS({ type: 'lookup', targetId: id });
+}
+
+function formatWhen(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === new Date().toDateString()) return `today ${time}`;
+  return `${date.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })} ${time}`;
+}
+
+function showEmpty(list, text) {
+  const div = document.createElement('div');
+  div.className = 'empty-state';
+  div.textContent = text;
+  list.replaceChildren(div);
+}
+
+// Device names come from other computers: always insert them as text, never as HTML
+function listRow(title, detail) {
+  const row = document.createElement('div');
+  row.className = 'list-row';
+  const main = document.createElement('div');
+  main.className = 'list-main';
+  const strong = document.createElement('strong');
+  strong.textContent = title;
+  const span = document.createElement('span');
+  span.textContent = detail;
+  main.append(strong, span);
+  row.append(main);
+  return { row, main, strong };
+}
+
+function smallButton(text, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn btn-sm';
+  btn.textContent = text;
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+
 function renderRecents() {
-  const list = state.config.recentDevices || [];
-  if (!list.length) {
-    state.el.recentsList.innerHTML = '<div class="empty-state">No recent connections yet. Enter a Remo ID above to connect.</div>';
+  const list = state.el.recentsList;
+  if (list.querySelector('input')) return; // a name is being edited
+  const recents = state.config.recentDevices || [];
+  state.el.clearRecentsBtn.classList.toggle('hidden', !recents.length);
+  if (!recents.length) {
+    showEmpty(list, 'Devices you connect to appear here.');
     return;
   }
-  state.el.recentsList.innerHTML = '';
-  for (const item of list) {
-    const card = document.createElement('div');
-    card.className = 'recent-item';
-    // The name comes from the other device: always insert it as text, never as HTML
-    const idEl = document.createElement('div');
-    idEl.className = 'recent-id';
-    idEl.textContent = formatId(item.id);
-    const nameEl = document.createElement('div');
-    nameEl.className = 'recent-meta';
-    nameEl.textContent = item.name || 'Remote PC';
-    card.append(idEl, nameEl);
-    card.addEventListener('click', () => {
-      state.el.remoteIdInput.value = formatId(item.id);
-      state.el.remotePasswordInput.focus();
-    });
-    state.el.recentsList.appendChild(card);
+  list.replaceChildren(
+    ...recents.map((item) => {
+      const name = item.alias || item.name || 'Unnamed device';
+      const { row, main, strong } = listRow(name, `${formatId(item.id)}, last used ${formatWhen(item.lastUsed)}`);
+      const dot = document.createElement('span');
+      const online = state.online.get(item.id);
+      dot.className = `status-dot ${online ? 'online' : 'unknown'}`;
+      dot.title = online === undefined ? 'Status unknown' : online ? 'Online' : 'Offline';
+      row.prepend(dot);
+      row.append(
+        smallButton('Rename', () => {
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.maxLength = 64;
+          input.value = name;
+          strong.replaceWith(input);
+          input.select();
+          let done = false;
+          const finish = (save) => {
+            if (done) return;
+            done = true;
+            input.remove();
+            const alias = input.value.trim();
+            if (save && alias !== name) {
+              updateRecents(state.config.recentDevices.map((r) => (r.id === item.id ? { ...r, alias } : r)));
+            } else {
+              renderRecents();
+            }
+          };
+          input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') finish(true);
+            if (e.key === 'Escape') finish(false);
+          });
+          input.addEventListener('blur', () => finish(true));
+          main.prepend(input);
+          input.focus();
+        }),
+        smallButton('Remove', () => updateRecents(state.config.recentDevices.filter((r) => r.id !== item.id))),
+        smallButton('Connect', () => {
+          state.el.remoteIdInput.value = formatId(item.id);
+          startConnect(item.id);
+        })
+      );
+      return row;
+    })
+  );
+}
+
+async function addHistory(session) {
+  const entry = {
+    id: session.peerId,
+    name: session.peerName,
+    unattended: session.unattended,
+    start: session.startedAt,
+    end: Date.now()
+  };
+  state.config = await window.remoAPI.saveConfig({ accessHistory: [entry, ...(state.config.accessHistory || [])] });
+  renderHistory();
+}
+
+function renderHistory() {
+  const history = state.config.accessHistory || [];
+  state.el.clearHistoryBtn.classList.toggle('hidden', !history.length);
+  if (!history.length) {
+    showEmpty(state.el.historyList, 'Nobody has connected to this PC yet.');
+    return;
   }
+  state.el.historyList.replaceChildren(
+    ...history.map((h) => {
+      const minutes = Math.max(1, Math.round((h.end - h.start) / 60000));
+      const how = h.unattended ? 'with password' : 'approved by you';
+      return listRow(h.name, `${formatId(h.id)}, ${formatWhen(h.start)}, ${minutes} min, ${how}`).row;
+    })
+  );
+}
+
+function applyTheme() {
+  const theme = state.config.theme || 'system';
+  const dark = theme === 'dark' || (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+}
+
+function startConnect(targetId) {
+  const fail = (text) => { state.el.connectFeedback.textContent = text; };
+  if (targetId.length < 6) return fail('Enter the 9-digit ID shown on the other PC.');
+  if (targetId === state.config.deviceId) return fail('This is the ID of this PC.');
+  if (!state.wsConnected) return fail('Not connected to the relay. Check Settings, then Reconnect.');
+
+  state.pendingConnect = { targetId, sessionId: randomHex(12) };
+  sendWS({
+    type: 'connect-request',
+    targetId,
+    sessionId: state.pendingConnect.sessionId,
+    password: state.el.remotePasswordInput.value || ''
+  });
+  state.el.connectFeedback.textContent = 'Waiting for the other PC to accept…';
+  state.el.connectBtn.disabled = true;
+  state.el.cancelConnectBtn.classList.remove('hidden');
+  clearTimeout(state.connectTimer);
+  state.connectTimer = setTimeout(() => finishConnectAttempt('The other PC did not answer.'), REQUEST_TIMEOUT_MS + 5000);
+}
+
+function finishConnectAttempt(message = '') {
+  clearTimeout(state.connectTimer);
+  state.pendingConnect = null;
+  state.el.connectFeedback.textContent = message;
+  state.el.connectBtn.disabled = false;
+  state.el.cancelConnectBtn.classList.add('hidden');
 }
 
 async function renderDiagnostics() {
@@ -1304,39 +1687,48 @@ async function renderDiagnostics() {
   state.diagnostics = diag;
   state.el.waylandSetupBtn.classList.toggle('hidden', !diag.waylandPortalAvailable);
   const items = [
-    ['OS / Platform', `${diag.platform} (${diag.arch})`],
-    ['Display Server', diag.sessionType],
-    ['Input Backend', diag.inputBackend],
-    ['Input Ready', diag.inputReady ? 'Yes' : 'Needs setup'],
-    ['Screen Permission', !diag.waylandPortalAvailable ? 'N/A' : diag.hasWaylandRestoreToken ? 'Saved' : 'Not saved yet'],
-    ['PipeWire Wayland', diag.waylandPipeWireEnabled ? 'Enabled' : 'N/A'],
-    ['Local LAN IP', (diag.localIps && diag.localIps.join(', ')) || 'None'],
-    ['Electron', diag.electronVersion],
-    ['App Version', diag.appVersion]
+    ['Remo version', diag.appVersion],
+    ['Electron version', diag.electronVersion],
+    ['System', `${diag.platform} ${diag.arch}, ${diag.sessionType}`],
+    ['Displays', diag.displayCount],
+    ['Mouse and keyboard control', diag.inputReady ? `Ready (${diag.inputBackend})` : 'Needs setup'],
+    ['Local network address', (diag.localIps || []).join(', ') || 'None']
   ];
-  state.el.diagnosticsGrid.innerHTML = items
-    .map(
-      ([k, v]) =>
-        `<div class="mini-stat"><span class="mini-label">${k}</span><span class="mini-value">${v}</span></div>`
-    )
-    .join('');
-
-  state.el.diagnosticsHints.innerHTML = (diag.hints || [])
-    .map((h) => `<div class="hint-box">${h}</div>`)
-    .join('');
+  if (diag.waylandPortalAvailable) {
+    items.push(['Screen sharing permission', diag.hasWaylandRestoreToken ? 'Saved' : 'Will ask on first connection']);
+  }
+  state.el.diagnosticsGrid.replaceChildren(
+    ...items.map(([label, value]) => {
+      const row = document.createElement('div');
+      const dt = document.createElement('dt');
+      const dd = document.createElement('dd');
+      dt.textContent = label;
+      dd.textContent = value;
+      row.append(dt, dd);
+      return row;
+    })
+  );
+  state.el.diagnosticsHints.replaceChildren(
+    ...(diag.hints || []).map((hint) => {
+      const p = document.createElement('p');
+      p.className = 'hint-box';
+      p.textContent = hint;
+      return p;
+    })
+  );
 }
 
 async function refreshLocalRelayStatus() {
   const status = await window.remoAPI.getLocalRelayStatus();
   if (status.running) {
-    state.el.toggleLocalRelayBtn.textContent = 'Stop Built-in LAN Relay';
+    state.el.toggleLocalRelayBtn.textContent = 'Stop local relay';
     const lanList = status.ips && status.ips.length
-      ? status.ips.map((ip) => `ws://${ip}:${status.port}`).join('  |  ')
+      ? status.ips.map((ip) => `ws://${ip}:${status.port}`).join(' or ')
       : `ws://127.0.0.1:${status.port}`;
-    state.el.localRelayInfo.textContent = `Running! Connect other PCs to: ${lanList}`;
+    state.el.localRelayInfo.textContent = `Other PCs can use ${lanList}`;
   } else {
-    state.el.toggleLocalRelayBtn.textContent = 'Start Built-in LAN Relay';
-    state.el.localRelayInfo.textContent = 'Built-in LAN relay is stopped.';
+    state.el.toggleLocalRelayBtn.textContent = 'Start local relay';
+    state.el.localRelayInfo.textContent = '';
   }
 }
 
@@ -1344,17 +1736,13 @@ function hydrateUI() {
   const c = state.config;
   state.el.myDeviceId.textContent = formatId(c.deviceId);
   state.el.myDeviceName.textContent = c.deviceName;
-  state.el.myPlatformTag.textContent = `${state.diagnostics.platform} • ${state.diagnostics.sessionType}`;
+  state.el.myPlatformTag.textContent = `${state.diagnostics.platform} ${state.diagnostics.sessionType}`;
   state.el.homeRelayLabel.textContent = c.relayUrl;
   state.el.homeAutostartLabel.textContent = c.autoStartOnBoot ? 'On' : 'Off';
 
-  if (c.unattendedEnabled && c.hasPassword) {
-    state.el.unattendedBadge.textContent = 'Password Access ON';
-    state.el.unattendedBadge.className = 'badge badge-success';
-  } else {
-    state.el.unattendedBadge.textContent = 'Manual Approval';
-    state.el.unattendedBadge.className = 'badge';
-  }
+  state.el.unattendedBadge.textContent = c.unattendedEnabled && c.hasPassword ? 'On' : 'Off';
+  state.el.settingTheme.value = c.theme || 'system';
+  applyTheme();
 
   state.el.settingDeviceName.value = c.deviceName;
   state.el.settingRelayUrl.value = c.relayUrl;
@@ -1363,13 +1751,14 @@ function hydrateUI() {
   state.el.settingAutoStart.checked = Boolean(c.autoStartOnBoot);
   state.el.settingMinimizeToTray.checked = Boolean(c.minimizeToTray);
   state.el.settingUnattendedEnabled.checked = Boolean(c.unattendedEnabled);
-  state.el.passwordStatusText.textContent = c.hasPassword
-    ? 'A password is set (stored securely with scrypt hash).'
-    : 'No password configured.';
+  state.el.settingRemoteUnlock.checked = Boolean(c.allowRemoteUnlock);
+  state.el.remoteUnlockRow.classList.toggle('hidden', state.diagnostics.platform !== 'linux');
+  state.el.passwordStatusText.textContent = c.hasPassword ? 'A password is set.' : 'No password set.';
 
   buildPermissionGrid(state.el.defaultPermsGrid, c.defaultPermissions, 'defaultPerm');
   buildPermissionGrid(state.el.unattendedPermsGrid, c.unattendedPermissions, 'unattendedPerm');
   renderRecents();
+  renderHistory();
 }
 
 function cacheElements() {
@@ -1384,8 +1773,10 @@ function cacheElements() {
     'settingUnattendedEnabled', 'settingNewPassword', 'savePasswordBtn', 'clearPasswordBtn',
     'passwordStatusText', 'defaultPermsGrid', 'saveDefaultPermsBtn', 'unattendedPermsGrid',
     'saveUnattendedPermsBtn', 'diagnosticsGrid', 'diagnosticsHints', 'refreshDiagBtn',
-    'viewerOverlay', 'viewerStage', 'viewerPeerName', 'viewerTransportBadge', 'viewerPermsSummary',
-    'viewerScreenSelect', 'viewerFitBtn', 'viewerControlToggleBtn', 'viewerClipboardBtn', 'viewerSendFileBtn',
+    'viewerOverlay', 'viewerStage', 'viewerPeerName', 'viewerTransportBadge', 'viewerStats', 'viewerDisplays',
+    'viewerUnlockBtn', 'settingRemoteUnlock', 'remoteUnlockRow',
+    'viewerMoreDisplaysBtn', 'viewerKeysSelect', 'viewerQualitySelect', 'connectBtn', 'cancelConnectBtn',
+    'hostSendFileBtn', 'historyList', 'clearHistoryBtn', 'settingTheme', 'viewerFitBtn', 'viewerControlToggleBtn', 'viewerClipboardSelect', 'viewerSendFileBtn',
     'viewerSystemActionSelect', 'viewerFullscreenBtn', 'viewerDisconnectBtn', 'remoteVideo',
     'remoteFallbackImg', 'viewerStatusOverlay', 'viewerStatusOverlayText', 'requestModal',
     'reqPeerTitle', 'reqPeerMeta', 'reqScreenSelect', 'reqScreenField', 'waylandSetupBtn', 'modalPermsGrid', 'rejectRequestBtn', 'acceptRequestBtn',
@@ -1401,54 +1792,35 @@ function bindEvents() {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  state.el.goSettingsBtn.addEventListener('click', () => switchTab('settings'));
+  state.el.goSettingsBtn.addEventListener('click', () => switchTab('access'));
 
   state.el.copyIdBtn.addEventListener('click', async () => {
     await window.remoAPI.writeClipboard(state.config.deviceId);
-    toast('Remo ID copied to clipboard!');
+    toast('ID copied.');
   });
 
   state.el.reconnectRelayBtn.addEventListener('click', () => {
     connectRelay();
-    toast('Reconnecting to relay server…');
   });
 
   // Connect form
   state.el.connectForm.addEventListener('submit', (e) => {
     e.preventDefault();
-    const targetId = normalizeId(state.el.remoteIdInput.value);
-    if (targetId.length < 6) {
-      state.el.connectFeedback.textContent = 'Please enter a valid Remo Device ID.';
-      return;
-    }
-    if (targetId === state.config.deviceId) {
-      state.el.connectFeedback.textContent = 'You cannot connect to your own device ID.';
-      return;
-    }
-    if (!state.wsConnected) {
-      state.el.connectFeedback.textContent = 'Not connected to Relay Server. Check Settings → Relay Server URL.';
-      return;
-    }
-    state.el.connectFeedback.textContent = 'Sending connection request…';
-    state.pendingConnect = { targetId, sessionId: randomHex(12) };
-    sendWS({
-      type: 'connect-request',
-      targetId,
-      sessionId: state.pendingConnect.sessionId,
-      password: state.el.remotePasswordInput.value || ''
-    });
+    startConnect(normalizeId(state.el.remoteIdInput.value));
   });
 
-  state.el.clearRecentsBtn.addEventListener('click', async () => {
-    state.config = await window.remoAPI.saveConfig({ recentDevices: [] });
-    renderRecents();
+  state.el.cancelConnectBtn.addEventListener('click', () => finishConnectAttempt());
+
+  state.el.clearRecentsBtn.addEventListener('click', () => updateRecents([]));
+
+  state.el.clearHistoryBtn.addEventListener('click', async () => {
+    state.config = await window.remoAPI.saveConfig({ accessHistory: [] });
+    renderHistory();
   });
 
   // Incoming modal buttons
   state.el.acceptRequestBtn.addEventListener('click', async () => {
-    const req = state.pendingIncomingRequest;
-    state.pendingIncomingRequest = null;
-    state.el.requestModal.classList.add('hidden');
+    const req = closeRequestModal();
     if (!req) return;
     const perms = readPermissionGrid(state.el.modalPermsGrid, 'modalPerm');
     const selectedScreenId =
@@ -1457,16 +1829,8 @@ function bindEvents() {
   });
 
   state.el.rejectRequestBtn.addEventListener('click', () => {
-    const req = state.pendingIncomingRequest;
-    state.pendingIncomingRequest = null;
-    state.el.requestModal.classList.add('hidden');
-    if (!req) return;
-    sendWS({
-      type: 'connect-reject',
-      targetId: req.fromId,
-      sessionId: req.sessionId,
-      reason: 'Connection declined by user.'
-    });
+    const req = closeRequestModal();
+    if (req) rejectRequest(req, 'The request was declined.');
   });
 
   // Live host permission toggles
@@ -1483,6 +1847,7 @@ function bindEvents() {
     const session = state.hostSession;
     if (key === 'control' && !e.target.checked) releaseAllInput(session);
     applyMediaPermissions(session);
+    sendLockState(session);
     if (key === 'view') {
       if (!e.target.checked) {
         stopHostFallbackStream(session);
@@ -1496,17 +1861,39 @@ function bindEvents() {
 
   state.el.hostScreenSelect.addEventListener('change', async (e) => {
     if (!state.hostSession || !e.target.value) return;
-    await switchHostScreen(state.hostSession, e.target.value, false);
+    const session = state.hostSession;
+    const choice = e.target.value;
+    if (choice === '__reselect__') e.target.value = session.activeSourceId;
+    await switchHostScreen(session, choice, false);
   });
 
   state.el.endIncomingBtn.addEventListener('click', () => closeHostSession(true));
+  state.el.hostSendFileBtn.addEventListener('click', () => chooseAndSendFile(() => state.hostSession));
 
   // Viewer toolbar buttons
-  state.el.viewerScreenSelect.addEventListener('change', (e) => {
-    const sourceId = e.target.value;
-    if (!sourceId || !state.viewerSession || !state.viewerSession.permissions.view) return;
-    sendDataToPeer(state.viewerSession, { kind: 'switch-screen', sourceId });
-    toast('Switching remote screen…');
+  state.el.viewerUnlockBtn.addEventListener('click', () => {
+    if (!state.viewerSession) return;
+    state.el.viewerUnlockBtn.blur();
+    state.el.viewerUnlockBtn.disabled = true;
+    sendDataToPeer(state.viewerSession, { kind: 'unlock' });
+  });
+
+  state.el.viewerMoreDisplaysBtn.addEventListener('click', () => {
+    if (!state.viewerSession) return;
+    sendDataToPeer(state.viewerSession, { kind: 'switch-screen', sourceId: '__reselect__' });
+    toast('A dialog opened on the remote PC. Select every display there, then share.');
+  });
+
+  state.el.viewerKeysSelect.addEventListener('change', (e) => {
+    const combo = e.target.value;
+    e.target.value = '';
+    e.target.blur();
+    if (combo) sendKeyCombo(combo);
+  });
+
+  state.el.viewerQualitySelect.addEventListener('change', (e) => {
+    e.target.blur();
+    if (state.viewerSession) sendDataToPeer(state.viewerSession, { kind: 'set-quality', quality: e.target.value });
   });
 
   state.el.viewerDisconnectBtn.addEventListener('click', () => closeViewerSession(true));
@@ -1515,7 +1902,7 @@ function bindEvents() {
     state.viewerSession.fitMode = !state.viewerSession.fitMode;
     state.el.remoteVideo.classList.toggle('original-size', !state.viewerSession.fitMode);
     state.el.remoteFallbackImg.classList.toggle('original-size', !state.viewerSession.fitMode);
-    state.el.viewerFitBtn.textContent = state.viewerSession.fitMode ? 'Fit' : '1:1';
+    state.el.viewerFitBtn.textContent = state.viewerSession.fitMode ? 'Fit' : 'Full size';
   });
 
   state.el.viewerControlToggleBtn.addEventListener('click', () => {
@@ -1525,44 +1912,63 @@ function bindEvents() {
     updateViewerPermissionsUI();
   });
 
-  state.el.viewerClipboardBtn.addEventListener('click', async () => {
-    if (!state.viewerSession || !state.viewerSession.permissions.clipboard) return;
-    const text = await window.remoAPI.readClipboard();
-    sendDataToPeer(state.viewerSession, { kind: 'clipboard-set', text });
-    toast('Sent your clipboard text to remote PC.');
-  });
-
-  state.el.viewerSendFileBtn.addEventListener('click', async () => {
-    if (!state.viewerSession || !state.viewerSession.permissions.fileTransfer) return;
-    const file = await window.remoAPI.chooseAndReadFile();
-    if (!file) return;
-    if (file.error) {
-      toast(file.error, 'error');
+  state.el.viewerClipboardSelect.addEventListener('change', async (e) => {
+    const action = e.target.value;
+    e.target.value = '';
+    e.target.blur();
+    const s = state.viewerSession;
+    if (!action || !s || !s.permissions.clipboard) return;
+    if (action === 'get') {
+      s.clipboardRequested = true;
+      sendDataToPeer(s, { kind: 'clipboard-get' });
       return;
     }
-    const viewer = state.viewerSession;
-    if (!viewer) return;
-    const sendPayload = (payload) =>
-      sendWS({ type: 'relay-data', targetId: viewer.peerId, sessionId: viewer.sessionId, payload });
-    if (file.base64Data.length <= FILE_CHUNK_SIZE) {
-      sendPayload({ kind: 'file', name: file.name, base64Data: file.base64Data });
-    } else {
-      const transferId = randomHex(8);
-      const total = Math.ceil(file.base64Data.length / FILE_CHUNK_SIZE);
-      for (let index = 0; index < total; index++) {
-        const data = file.base64Data.slice(index * FILE_CHUNK_SIZE, (index + 1) * FILE_CHUNK_SIZE);
-        sendPayload({ kind: 'file-chunk', transferId, index, total, name: file.name, data });
+    sendDataToPeer(s, { kind: 'clipboard-set', text: await window.remoAPI.readClipboard() });
+    toast('Clipboard sent.');
+  });
+
+  state.el.viewerSendFileBtn.addEventListener('click', () => chooseAndSendFile(() => state.viewerSession));
+
+  // Without this, dropping a file anywhere would navigate the window to it
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    const allowed = Boolean(state.viewerSession?.permissions.fileTransfer);
+    e.dataTransfer.dropEffect = allowed ? 'copy' : 'none';
+    state.el.viewerStage.classList.toggle('dropping', allowed);
+  });
+  window.addEventListener('dragleave', () => state.el.viewerStage.classList.remove('dropping'));
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    state.el.viewerStage.classList.remove('dropping');
+    const session = state.viewerSession;
+    if (!session?.permissions.fileTransfer) return;
+    for (const file of [...e.dataTransfer.files]) {
+      if (file.size > 25 * 1024 * 1024) {
+        toast(`${file.name} is larger than 25 MB.`, 'error');
+        continue;
+      }
+      try {
+        const url = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+        if (state.viewerSession !== session) return;
+        await sendFileToPeer(session, { name: file.name, base64Data: url.slice(url.indexOf(',') + 1) });
+      } catch {
+        toast(`Could not read ${file.name}.`, 'error'); // for example a folder
       }
     }
-    toast(`Sent file: ${file.name}`);
   });
 
   state.el.viewerSystemActionSelect.addEventListener('change', (e) => {
     const action = e.target.value;
     e.target.value = '';
+    e.target.blur();
     if (!action || !state.viewerSession || !state.viewerSession.permissions.system) return;
+    if (action !== 'lock' && !window.confirm(`${action === 'restart' ? 'Restart' : 'Shut down'} the remote PC?`)) return;
     sendDataToPeer(state.viewerSession, { kind: 'system-action', action });
-    toast(`Sent system action: ${action}`);
   });
 
   state.el.viewerFullscreenBtn.addEventListener('click', () => {
@@ -1573,7 +1979,23 @@ function bindEvents() {
     }
   });
 
+  // In full screen, let Alt+Tab, Super and Esc reach the remote PC. Holding Esc leaves full screen.
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement) {
+      navigator.keyboard?.lock?.().catch(() => {});
+      toast('Hold Esc to leave full screen.');
+    } else {
+      navigator.keyboard?.unlock?.();
+    }
+  });
+
   // Settings actions
+  state.el.settingTheme.addEventListener('change', async (e) => {
+    state.config = await window.remoAPI.saveConfig({ theme: e.target.value });
+    applyTheme();
+  });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+
   state.el.useLocalRelayPresetBtn.addEventListener('click', () => {
     state.el.settingRelayUrl.value = 'ws://127.0.0.1:8080';
   });
@@ -1582,11 +2004,11 @@ function bindEvents() {
     const cur = await window.remoAPI.getLocalRelayStatus();
     if (cur.running) {
       await window.remoAPI.stopLocalRelay();
-      toast('Built-in LAN relay stopped.');
+      toast('Local relay stopped.');
     } else {
       const res = await window.remoAPI.startLocalRelay();
       if (res.running) {
-        toast('Built-in LAN relay started on port 8080!');
+        toast('Local relay started.');
       } else {
         toast(res.error || 'Could not start local relay.', 'error');
       }
@@ -1600,7 +2022,7 @@ function bindEvents() {
       iceServers = JSON.parse(state.el.settingIceServers.value);
       if (!Array.isArray(iceServers)) throw new Error('Must be a JSON array');
     } catch {
-      toast('STUN/TURN Servers must be a valid JSON array.', 'error');
+      toast('STUN and TURN servers must be a JSON array.', 'error');
       return;
     }
 
@@ -1612,30 +2034,34 @@ function bindEvents() {
     });
     hydrateUI();
     connectRelay();
-    toast('Network settings saved.');
+    toast('Saved.');
   });
 
   state.el.settingAutoStart.addEventListener('change', async (e) => {
     const res = await window.remoAPI.setAutoStart(e.target.checked);
     state.config.autoStartOnBoot = res.enabled;
     state.el.homeAutostartLabel.textContent = res.enabled ? 'On' : 'Off';
-    toast(res.enabled ? 'Auto-run on PC boot enabled.' : 'Auto-run on PC boot disabled.');
+    toast(res.enabled ? 'Remo will start with this PC.' : 'Remo will not start with this PC.');
   });
 
   state.el.settingMinimizeToTray.addEventListener('change', async (e) => {
     state.config = await window.remoAPI.saveConfig({ minimizeToTray: e.target.checked });
-    toast('Tray behavior updated.');
   });
 
   state.el.settingUnattendedEnabled.addEventListener('change', async (e) => {
     if (e.target.checked && !state.config.hasPassword) {
       e.target.checked = false;
-      toast('Set a password first to enable unattended access.', 'error');
+      toast('Save a password first.', 'error');
       return;
     }
     state.config = await window.remoAPI.saveConfig({ unattendedEnabled: e.target.checked });
     hydrateUI();
-    toast(e.target.checked ? 'Unattended password access enabled.' : 'Manual approval mode enabled.');
+    toast(e.target.checked ? 'Password access is on.' : 'Password access is off.');
+  });
+
+  state.el.settingRemoteUnlock.addEventListener('change', async (e) => {
+    state.config = await window.remoAPI.saveConfig({ allowRemoteUnlock: e.target.checked });
+    toast(e.target.checked ? 'Remote unlock is on.' : 'Remote unlock is off.');
   });
 
   state.el.savePasswordBtn.addEventListener('click', async () => {
@@ -1648,37 +2074,38 @@ function bindEvents() {
     state.el.settingNewPassword.value = '';
     state.config = await window.remoAPI.getConfig();
     hydrateUI();
-    toast('Unattended password saved & enabled!');
+    toast('Password saved. Password access is on.');
   });
 
   state.el.clearPasswordBtn.addEventListener('click', async () => {
     await window.remoAPI.clearPassword();
     state.config = await window.remoAPI.getConfig();
     hydrateUI();
-    toast('Password removed. Manual approval is now required.');
+    toast('Password removed. Connections now need your approval.');
   });
 
   state.el.saveDefaultPermsBtn.addEventListener('click', async () => {
     const perms = readPermissionGrid(state.el.defaultPermsGrid, 'defaultPerm');
     state.config = await window.remoAPI.saveConfig({ defaultPermissions: perms });
-    toast('Default permissions saved.');
+    toast('Saved.');
   });
 
   state.el.saveUnattendedPermsBtn.addEventListener('click', async () => {
     const perms = readPermissionGrid(state.el.unattendedPermsGrid, 'unattendedPerm');
     state.config = await window.remoAPI.saveConfig({ unattendedPermissions: perms });
-    toast('Unattended permissions saved.');
+    toast('Saved.');
   });
 
   // Approve once while sitting at this PC, so the first remote connection needs nobody here
   state.el.waylandSetupBtn.addEventListener('click', async () => {
-    const res = await window.remoAPI.startWaylandPortal();
+    const res = await window.remoAPI.startWaylandPortal(true);
     if (!res?.ok) toast(res?.error || 'Could not open the screen permission dialog.', 'error');
   });
 
   state.el.refreshDiagBtn.addEventListener('click', () => renderDiagnostics());
 
   window.remoAPI.onWindowShowTab((tab) => switchTab(tab));
+  window.remoAPI.onLockChanged(handleLockChanged);
   window.remoAPI.onWaylandPortalEvent((msg) => handleWaylandPortalEvent(msg));
 
   bindRemoteInputEvents();
@@ -1694,6 +2121,7 @@ async function init() {
   bindEvents();
   await refreshLocalRelayStatus();
   connectRelay();
+  setInterval(checkRecentsOnline, 30000);
 }
 
 window.addEventListener('DOMContentLoaded', init);
