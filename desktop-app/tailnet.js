@@ -17,7 +17,14 @@ if ! command -v tailscale >/dev/null; then
   trap 'rm -rf "$dir"' EXIT
   if command -v curl >/dev/null; then curl -fsSL https://tailscale.com/install.sh -o "$dir/install.sh"
   else wget -qO "$dir/install.sh" https://tailscale.com/install.sh; fi
-  sh "$dir/install.sh"
+  if ! sh "$dir/install.sh"; then
+    # The installer stops when any other apt source on this PC is broken, such as a PPA without
+    # packages for this release. By then it has added its own source, so refresh only that one.
+    list=/etc/apt/sources.list.d/tailscale.list
+    [ -s "$list" ] && command -v apt-get >/dev/null || exit 1
+    apt-get update -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+    DEBIAN_FRONTEND=noninteractive apt-get install -y tailscale tailscale-archive-keyring
+  fi
 fi
 if command -v systemctl >/dev/null; then systemctl enable --now tailscaled; fi
 tailscale set --operator="$1"
@@ -143,4 +150,4 @@ async function setUpTailnet({ port, prepared, onStep, openUrl }) {
   return { ip: status.ip, relayIp: await findRelay(status.peers, port) };
 }
 
-module.exports = { setUpTailnet, parseStatus };
+module.exports = { setUpTailnet, parseStatus, ROOT_SCRIPT };
